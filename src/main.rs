@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use clap::Parser;
+use rustyms::color::ColorBy;
 use rustyms::select::SelectionArgs;
 use rustyms::{PlotRequest, plot};
 use std::path::PathBuf;
@@ -33,6 +34,12 @@ struct Cli {
     /// Data column for a visibility y axis (same choices as --xdatacolumn)
     #[arg(long, default_value = "data")]
     ydatacolumn: String,
+
+    /// Color pixels by a third axis (same choices as --xaxis) instead of by density.
+    /// Category axes (scan, field, spw, corr, ant1, ...) get distinct colors;
+    /// others show the mean value per pixel. Visibility axes use --ydatacolumn.
+    #[arg(long, default_value = "none")]
+    coloraxis: String,
 
     /// Fields by ID or name, e.g. 0,2 or 3C286 or J1*
     #[arg(long, default_value = "")]
@@ -92,6 +99,7 @@ fn main() -> Result<()> {
         yaxis: c.yaxis,
         xdatacolumn: c.xdatacolumn,
         ydatacolumn: c.ydatacolumn,
+        coloraxis: c.coloraxis,
         selection: SelectionArgs {
             field: c.field,
             spw: c.spw,
@@ -121,5 +129,10 @@ fn main() -> Result<()> {
     println!("plotted {} samples in {:.2}s -> {}", s.nsamples, t0.elapsed().as_secs_f64(), req.plotfile.display());
     println!("x range: [{}, {}]", s.xrange.0, s.xrange.1);
     println!("y range: [{}, {}]", s.yrange.0, s.yrange.1);
+    match &s.color {
+        ColorBy::Density => {}
+        ColorBy::Continuous { label, range, .. } => println!("color: {label}, range [{}, {}]", range.0, range.1),
+        ColorBy::Categorical { label, values, .. } => println!("color: {label}, {} categories", values.len()),
+    }
     Ok(())
 }

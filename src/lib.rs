@@ -2,9 +2,11 @@
 //! axes, data columns and data selection.
 //!
 //! Instead of drawing every visibility as a point, all selected samples are
-//! binned into the plot's pixel grid and each pixel is colored by log(count).
+//! binned into the plot's pixel grid. Each pixel is colored by log(count), or
+//! by a third "color axis".
 
 pub mod axis;
+pub mod color;
 pub mod datacol;
 pub mod gui;
 pub mod ms;
@@ -13,11 +15,13 @@ pub mod select;
 
 use anyhow::{Result, bail};
 use axis::{Axis, RowData, value};
+use color::{ColorBy, Grid};
 use datacol::{Column, DataColumn};
 use ms::MsMeta;
 use rayon::prelude::*;
 use rubbl_casatables::{Table, TableOpenMode};
 use select::{Selection, SelectionArgs};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -29,6 +33,8 @@ pub struct PlotRequest {
     pub yaxis: String,
     pub xdatacolumn: String,
     pub ydatacolumn: String,
+    /// Axis to color pixels by; "" or "none" colors by density.
+    pub coloraxis: String,
     pub selection: SelectionArgs,
     pub plotfile: PathBuf,
     pub width: u32,
@@ -40,6 +46,7 @@ pub struct PlotSummary {
     /// Data ranges of the plotted samples (before padding).
     pub xrange: (f64, f64),
     pub yrange: (f64, f64),
+    pub color: ColorBy,
     pub warnings: Vec<String>,
 }
 
@@ -52,13 +59,23 @@ pub struct Progress {
     pub sorting: AtomicBool,
 }
 
+type Range = (f64, f64);
+const EMPTY: Range = (f64::INFINITY, f64::NEG_INFINITY);
+
+fn extend(r: &mut Range, v: f64) {
+    *r = (r.0.min(v), r.1.max(v));
+}
+
 /// A validated plot request: parsed axes, data columns, selection, and an open reader.
 struct Plan {
     ms: MsMeta,
     xaxis: Axis,
     yaxis: Axis,
+    caxis: Option<Axis>,
     xdc: DataColumn,
     ydc: DataColumn,
+    /// A visibility color axis uses the y data column.
+    cdc: DataColumn,
     sel: Selection,
     reader: RowReader,
     include_flagged: bool,
@@ -70,25 +87,38 @@ impl Plan {
         let ms = MsMeta::load(&req.vis)?;
         let mut warnings = Vec::new();
         let (xaxis, yaxis) = (Axis::parse(&req.xaxis)?, Axis::parse(&req.yaxis)?);
+        let caxis = match req.coloraxis.trim().to_lowercase().as_str() {
+            "" | "none" => None,
+            s => Some(Axis::parse(s)?),
+        };
         let mut dc = |axis: Axis, s: &str| -> Result<DataColumn> {
             let d = DataColumn::parse(s)?;
             if axis.uses_vis() { d.resolve(|c| ms.has_column(c), &mut warnings) } else { Ok(d) }
         };
         let (xdc, ydc) = (dc(xaxis, &req.xdatacolumn)?, dc(yaxis, &req.ydatacolumn)?);
+        let cdc = match caxis {
+            Some(a) => dc(a, &req.ydatacolumn)?,
+            None => ydc,
+        };
+        warnings.dedup();
         let sel = Selection::new(&req.selection, &ms)?;
-        let reader = RowReader::new(&req.vis, &ms, [(xaxis, xdc), (yaxis, ydc)], &sel, &mut warnings)?;
-        let include_flagged = xaxis.uses_flag_values() || yaxis.uses_flag_values();
-        Ok(Plan { ms, xaxis, yaxis, xdc, ydc, sel, reader, include_flagged, warnings })
+        let mut axes = vec![(xaxis, xdc), (yaxis, ydc)];
+        axes.extend(caxis.map(|a| (a, cdc)));
+        let reader = RowReader::new(&req.vis, &ms, &axes, &sel, &mut warnings)?;
+        let include_flagged = axes.iter().any(|(a, _)| a.uses_flag_values());
+        Ok(Plan { ms, xaxis, yaxis, caxis, xdc, ydc, cdc, sel, reader, include_flagged, warnings })
     }
 
-    /// Call `f(x, y)` for every selected sample whose values are finite.
-    fn for_each_xy(&mut self, progress: Option<&Progress>, mut f: impl FnMut(f64, f64)) -> Result<()> {
-        let Plan { ms, xaxis, yaxis, xdc, ydc, sel, reader, include_flagged, .. } = self;
-        let (xaxis, yaxis, xdc, ydc, ms) = (*xaxis, *yaxis, *xdc, *ydc, &*ms);
-        for_each_sample(reader, ms, sel, *include_flagged, progress, |row, c, p| {
-            let (x, y) = (value(xaxis, xdc, ms, row, c, p), value(yaxis, ydc, ms, row, c, p));
-            if x.is_finite() && y.is_finite() {
-                f(x, y);
+    /// Call `f(x, y, c)` for every selected sample whose values are finite.
+    /// `c` is the color-axis value (0 without a color axis).
+    fn for_each_xyc(&mut self, progress: Option<&Progress>, mut f: impl FnMut(f64, f64, f64)) -> Result<()> {
+        let Plan { ms, xaxis, yaxis, caxis, xdc, ydc, cdc, sel, reader, include_flagged, .. } = self;
+        let (xaxis, yaxis, caxis, xdc, ydc, cdc, ms) = (*xaxis, *yaxis, *caxis, *xdc, *ydc, *cdc, &*ms);
+        for_each_sample(reader, ms, sel, *include_flagged, progress, |row, ch, p| {
+            let (x, y) = (value(xaxis, xdc, ms, row, ch, p), value(yaxis, ydc, ms, row, ch, p));
+            let c = caxis.map_or(0.0, |a| value(a, cdc, ms, row, ch, p));
+            if x.is_finite() && y.is_finite() && c.is_finite() {
+                f(x, y, c);
             }
         })
     }
@@ -104,11 +134,75 @@ impl Plan {
             .sum()
     }
 
+    /// How to color pixels, given the range of color-axis values.
+    fn color_by(&self, crange: Range) -> ColorBy {
+        match self.caxis {
+            None => ColorBy::Density,
+            Some(axis) => {
+                let label = axis_label(axis, self.cdc, crange);
+                if axis.is_categorical() {
+                    ColorBy::Categorical { axis, label, values: self.categories(axis) }
+                } else {
+                    ColorBy::Continuous { axis, label, range: crange }
+                }
+            }
+        }
+    }
+
+    /// Values of a categorical axis in the row selection, with legend labels.
+    fn categories(&self, axis: Axis) -> Vec<(i64, String)> {
+        let ms = &self.ms;
+        let rows: Vec<usize> = (0..ms.nrow).filter(|&r| self.sel.row_selected(ms, r)).collect();
+        let named = |id: i64, names: &[String]| match names.get(id as usize) {
+            Some(n) if !n.is_empty() => format!("{id}: {n}"),
+            _ => id.to_string(),
+        };
+        let mut out = BTreeMap::new();
+        let mut from_column = |col: &[i32], names: &[String]| {
+            for &r in &rows {
+                out.entry(col[r] as i64).or_insert_with(|| named(col[r] as i64, names));
+            }
+        };
+        match axis {
+            Axis::Scan => from_column(&ms.scan, &[]),
+            Axis::Field => from_column(&ms.field, &ms.field_names),
+            Axis::Ant1 => from_column(&ms.ant1, &ms.ant_names),
+            Axis::Ant2 => from_column(&ms.ant2, &ms.ant_names),
+            Axis::Observation => from_column(&ms.obs, &[]),
+            Axis::Intent => from_column(&ms.state, &ms.state_modes),
+            Axis::Feed1 => from_column(&ms.feed1, &[]),
+            Axis::Feed2 => from_column(&ms.feed2, &[]),
+            Axis::Spw => {
+                for &r in &rows {
+                    let w = ms.spw_of_row(r) as i64;
+                    out.entry(w).or_insert_with(|| named(w, &ms.spw_names));
+                }
+            }
+            Axis::Corr => {
+                for &r in &rows {
+                    let types = &ms.pol_corr_types[ms.pol_of_row(r)];
+                    for &i in &self.sel.corrs[ms.ddid[r] as usize] {
+                        out.entry(types[i] as i64).or_insert_with(|| ms::corr_name(types[i]).to_string());
+                    }
+                }
+            }
+            Axis::Flag | Axis::FlagRow => {
+                out.insert(0, "unflagged".into());
+                out.insert(1, "flagged".into());
+            }
+            _ => {}
+        }
+        out.into_iter().collect()
+    }
+
     /// Axis labels and plot title for the given data ranges.
-    fn labels(&self, xr: (f64, f64), yr: (f64, f64)) -> (String, String, String) {
+    fn labels(&self, xr: Range, yr: Range, color: &ColorBy) -> (String, String, String) {
         let (xl, yl) = (axis_label(self.xaxis, self.xdc, xr), axis_label(self.yaxis, self.ydc, yr));
         let short = |l: &str| l.split(" (").next().unwrap_or(l).to_string();
-        let title = format!("{} vs. {}", short(&yl), short(&xl));
+        let mut title = format!("{} vs. {}", short(&yl), short(&xl));
+        if let ColorBy::Continuous { label, .. } | ColorBy::Categorical { label, .. } = color {
+            title += &format!(", colored by {}", short(label));
+        }
         (xl, yl, title)
     }
 }
@@ -118,47 +212,57 @@ pub fn plot(req: &PlotRequest) -> Result<PlotSummary> {
     let mut plan = Plan::new(req)?;
 
     // Pass 1: data ranges, so no sample falls outside the plot.
-    let (mut xr, mut yr, mut n) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY), 0u64);
-    plan.for_each_xy(None, |x, y| {
-        xr = (xr.0.min(x), xr.1.max(x));
-        yr = (yr.0.min(y), yr.1.max(y));
+    let (mut xr, mut yr, mut cr, mut n) = (EMPTY, EMPTY, EMPTY, 0u64);
+    plan.for_each_xyc(None, |x, y, c| {
+        extend(&mut xr, x);
+        extend(&mut yr, y);
+        extend(&mut cr, c);
         n += 1;
     })?;
     if n == 0 {
         bail!("the selection contains no unflagged data to plot");
     }
 
-    let (xlabel, ylabel, title) = plan.labels(xr, yr);
+    let color = plan.color_by(cr);
+    let (xlabel, ylabel, title) = plan.labels(xr, yr, &color);
     let xf = plot::AxisFrame { axis: plan.xaxis, label: xlabel, range: pad(xr, plan.xaxis) };
     let yf = plot::AxisFrame { axis: plan.yaxis, label: ylabel, range: pad(yr, plan.yaxis) };
 
     // Pass 2: bin into the plotting area's pixels.
-    plot::render(&req.plotfile, (req.width, req.height), &title, &xf, &yf, |w, h| {
-        let mut counts = vec![0u32; (w * h) as usize];
+    plot::render(&req.plotfile, (req.width, req.height), &title, &xf, &yf, &color, |w, h| {
+        let mut grid = Grid::new(w as usize, h as usize, color.channels());
         let (sx, sy) = (w as f64 / (xf.range.1 - xf.range.0), h as f64 / (yf.range.1 - yf.range.0));
-        plan.for_each_xy(None, |x, y| {
+        plan.for_each_xyc(None, |x, y, c| {
             let px = (((x - xf.range.0) * sx) as u32).min(w - 1);
             let py = (h - 1) - (((y - yf.range.0) * sy) as u32).min(h - 1);
-            counts[(py * w + px) as usize] += 1;
+            grid.add((py * w + px) as usize, c, &color);
         })?;
-        Ok(counts)
+        Ok(grid)
     })?;
 
-    Ok(PlotSummary { nsamples: n, xrange: xr, yrange: yr, warnings: plan.warnings })
+    Ok(PlotSummary { nsamples: n, xrange: xr, yrange: yr, color, warnings: plan.warnings })
+}
+
+/// Sample values as f32 offsets: (x, y), or (x, y, color) with a color axis.
+enum Points {
+    Xy(Vec<[f32; 2]>),
+    Xyc(Vec<[f32; 3]>),
 }
 
 /// All selected samples held in memory, for fast re-binning when zooming.
 ///
-/// Values are stored as f32 offsets from the first sample (8 bytes per sample)
-/// without losing precision on large values like TIME. Samples are sorted by
-/// x, so a zoomed view only visits the samples inside its x range.
+/// Values are stored as f32 offsets from the first sample (8 bytes per sample,
+/// 12 with a color axis) without losing precision on large values like TIME.
+/// Samples are sorted by x, so a zoomed view only visits the samples inside
+/// its x range.
 pub struct Samples {
-    xy: Vec<[f32; 2]>,
-    offset: (f64, f64),
-    pub xrange: (f64, f64),
-    pub yrange: (f64, f64),
+    points: Points,
+    offset: (f64, f64, f64),
+    pub xrange: Range,
+    pub yrange: Range,
     pub xaxis: Axis,
     pub yaxis: Axis,
+    pub color: ColorBy,
     pub xlabel: String,
     pub ylabel: String,
     pub title: String,
@@ -171,28 +275,50 @@ impl Samples {
         if let Some(p) = progress {
             p.total.store(plan.ms.nrow, Ordering::Relaxed);
         }
-        let mut xy = Vec::with_capacity(plan.max_samples());
+        let cap = plan.max_samples();
+        let mut points = match plan.caxis {
+            None => Points::Xy(Vec::with_capacity(cap)),
+            Some(_) => Points::Xyc(Vec::with_capacity(cap)),
+        };
+        // For a categorical color axis, store each sample's palette slot
+        // instead of its value, so binning needs no per-sample arithmetic.
+        let first_category = plan.caxis.filter(|a| a.is_categorical()).map(|a| plan.categories(a).first().map_or(0, |c| c.0));
         let mut offset = None;
-        let (mut xr, mut yr) = ((f64::INFINITY, f64::NEG_INFINITY), (f64::INFINITY, f64::NEG_INFINITY));
-        plan.for_each_xy(progress, |x, y| {
-            let (ox, oy) = *offset.get_or_insert((x, y));
-            xy.push([(x - ox) as f32, (y - oy) as f32]);
-            xr = (xr.0.min(x), xr.1.max(x));
-            yr = (yr.0.min(y), yr.1.max(y));
+        let (mut xr, mut yr, mut cr) = (EMPTY, EMPTY, EMPTY);
+        plan.for_each_xyc(progress, |x, y, c| {
+            let (ox, oy, oc) = *offset.get_or_insert((x, y, c));
+            match &mut points {
+                Points::Xy(v) => v.push([(x - ox) as f32, (y - oy) as f32]),
+                Points::Xyc(v) => {
+                    let cv = match first_category {
+                        Some(min) => color::palette_slot(c.round() as i64, min) as f32,
+                        None => (c - oc) as f32,
+                    };
+                    v.push([(x - ox) as f32, (y - oy) as f32, cv]);
+                }
+            }
+            extend(&mut xr, x);
+            extend(&mut yr, y);
+            extend(&mut cr, c);
         })?;
         let Some(offset) = offset else { bail!("the selection contains no unflagged data to plot") };
         if let Some(p) = progress {
             p.sorting.store(true, Ordering::Relaxed);
         }
-        xy.par_sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-        let (xlabel, ylabel, title) = plan.labels(xr, yr);
+        match &mut points {
+            Points::Xy(v) => v.par_sort_unstable_by(|a, b| a[0].total_cmp(&b[0])),
+            Points::Xyc(v) => v.par_sort_unstable_by(|a, b| a[0].total_cmp(&b[0])),
+        }
+        let color = plan.color_by(cr);
+        let (xlabel, ylabel, title) = plan.labels(xr, yr, &color);
         Ok(Samples {
-            xy,
+            points,
             offset,
             xrange: xr,
             yrange: yr,
             xaxis: plan.xaxis,
             yaxis: plan.yaxis,
+            color,
             xlabel,
             ylabel,
             title,
@@ -201,67 +327,101 @@ impl Samples {
     }
 
     pub fn len(&self) -> usize {
-        self.xy.len()
+        match &self.points {
+            Points::Xy(v) => v.len(),
+            Points::Xyc(v) => v.len(),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.xy.is_empty()
+        self.len() == 0
     }
 
     /// The full data ranges, padded as in the PNG plots.
-    pub fn padded_ranges(&self) -> ((f64, f64), (f64, f64)) {
+    pub fn padded_ranges(&self) -> (Range, Range) {
         (pad(self.xrange, self.xaxis), pad(self.yrange, self.yaxis))
     }
 
-    /// Count samples per pixel of a `w` x `h` grid covering `xr` x `yr`
-    /// (row 0 at the top), in parallel. Samples outside the view are skipped.
-    pub fn bin(&self, xr: (f64, f64), yr: (f64, f64), w: usize, h: usize) -> Vec<u32> {
+    /// Bin the samples into a `w` x `h` grid covering `xr` x `yr` (row 0 at
+    /// the top), in parallel. Samples outside the view are skipped.
+    pub fn bin(&self, xr: Range, yr: Range, w: usize, h: usize) -> Grid {
+        match &self.points {
+            Points::Xy(p) => self.bin_points(p, xr, yr, w, h),
+            Points::Xyc(p) => self.bin_points(p, xr, yr, w, h),
+        }
+    }
+
+    fn bin_points<const N: usize>(&self, all: &[[f32; N]], xr: Range, yr: Range, w: usize, h: usize) -> Grid {
         // Only the samples inside the x range (they're sorted by x).
         let (rel0, rel1) = (xr.0 - self.offset.0, xr.1 - self.offset.0);
-        let lo = self.xy.partition_point(|p| (p[0] as f64) < rel0);
-        let hi = self.xy.partition_point(|p| (p[0] as f64) < rel1);
-        let pts = &self.xy[lo..hi];
-
-        // One chunk (and so one private grid) per thread: grids are megabytes,
-        // so making more of them costs more than the binning itself. Grids are
-        // column-major because sorted samples fill them column by column.
-        let chunk = pts.len().div_ceil(rayon::current_num_threads()).max(1);
-        let (sx, sy) = (w as f64 / (xr.1 - xr.0), h as f64 / (yr.1 - yr.0));
-        let (ox, oy) = (self.offset.0 - xr.0, self.offset.1 - yr.0);
-        let (wf, hf) = (w as f64, h as f64);
-        let grids: Vec<Vec<u32>> = pts
-            .par_chunks(chunk)
-            .map(|c| {
-                let mut grid = vec![0u32; w * h];
-                for p in c {
-                    let (fx, fy) = ((p[0] as f64 + ox) * sx, (p[1] as f64 + oy) * sy);
-                    if fx >= 0.0 && fx < wf && fy >= 0.0 && fy < hf {
-                        // SAFETY: both are finite and within [0, w) / [0, h) after the check above.
-                        let (px, py) = unsafe { (fx.to_int_unchecked::<usize>(), fy.to_int_unchecked::<usize>()) };
-                        grid[px * h + (h - 1 - py)] += 1;
-                    }
-                }
-                grid
-            })
-            .collect();
-
-        // Sum the per-thread grids, in parallel over blocks of pixels.
-        const BLOCK: usize = 1 << 14;
-        let mut total = vec![0u32; w * h];
-        total.par_chunks_mut(BLOCK).enumerate().for_each(|(i, out)| {
-            for g in &grids {
-                out.iter_mut().zip(&g[i * BLOCK..]).for_each(|(a, b)| *a += b);
+        let lo = all.partition_point(|p| (p[0] as f64) < rel0);
+        let hi = all.partition_point(|p| (p[0] as f64) < rel1);
+        let pts = &all[lo..hi];
+        let k = self.color.channels();
+        // The coloring mode is chosen once here, so each inner loop is specialized.
+        match &self.color {
+            ColorBy::Density => accumulate(pts, self.offset, xr, yr, w, h, k, |g, i, _| g.counts[i] += 1),
+            ColorBy::Continuous { range, .. } => {
+                // t = (value - range.0) / span, with value = p[2] + offset.
+                let base = range.0 - self.offset.2;
+                let inv = if range.1 > range.0 { 1.0 / (range.1 - range.0) } else { 0.0 };
+                accumulate(pts, self.offset, xr, yr, w, h, k, |g, i, p| {
+                    g.counts[i] += 1;
+                    g.sums[i] += ((p[N - 1] as f64 - base) * inv).clamp(0.0, 1.0) as f32;
+                })
             }
-        });
-        // Transpose to row-major.
-        let mut rows = vec![0u32; w * h];
-        rows.par_chunks_mut(w.max(1)).enumerate().for_each(|(py, out)| {
-            for (px, v) in out.iter_mut().enumerate() {
-                *v = total[px * h + py];
+            ColorBy::Categorical { .. } => {
+                let pal = color::PALETTE.map(|c| c.map(|v| v as f32));
+                accumulate(pts, self.offset, xr, yr, w, h, k, |g, i, p| {
+                    g.counts[i] += 1;
+                    let c = pal[p[N - 1] as usize % pal.len()];
+                    let s = &mut g.sums[i * 3..i * 3 + 3];
+                    s[0] += c[0];
+                    s[1] += c[1];
+                    s[2] += c[2];
+                })
             }
-        });
-        rows
+        }
     }
+}
+
+/// Bin `pts` into a `w` x `h` grid over `xr` x `yr` (row 0 at the top),
+/// calling `add(grid, pixel, point)` for each point in view.
+///
+/// One chunk (and so one private grid) per thread: grids are megabytes, so
+/// making more of them costs more than the binning itself. Grids are
+/// column-major because x-sorted samples fill them column by column.
+#[allow(clippy::too_many_arguments)]
+fn accumulate<const N: usize>(
+    pts: &[[f32; N]],
+    offset: (f64, f64, f64),
+    xr: Range,
+    yr: Range,
+    w: usize,
+    h: usize,
+    k: usize,
+    add: impl Fn(&mut Grid, usize, &[f32; N]) + Sync,
+) -> Grid {
+    let chunk = pts.len().div_ceil(rayon::current_num_threads()).max(1);
+    let (sx, sy) = (w as f64 / (xr.1 - xr.0), h as f64 / (yr.1 - yr.0));
+    let (ox, oy) = (offset.0 - xr.0, offset.1 - yr.0);
+    let (wf, hf) = (w as f64, h as f64);
+    let grids: Vec<Grid> = pts
+        .par_chunks(chunk)
+        .map(|c| {
+            let mut grid = Grid::new(w, h, k);
+            for p in c {
+                let (fx, fy) = ((p[0] as f64 + ox) * sx, (p[1] as f64 + oy) * sy);
+                if fx >= 0.0 && fx < wf && fy >= 0.0 && fy < hf {
+                    // SAFETY: both are finite and within [0, w) / [0, h) after the check above.
+                    let (px, py) = unsafe { (fx.to_int_unchecked::<usize>(), fy.to_int_unchecked::<usize>()) };
+                    add(&mut grid, px * h + (h - 1 - py), p);
+                }
+            }
+            grid
+        })
+        .collect();
+    Grid::sum(&grids, w, h, k).from_col_major()
 }
 
 fn axis_label(axis: Axis, dc: DataColumn, range: (f64, f64)) -> String {
@@ -298,13 +458,13 @@ impl RowReader {
     fn new(
         path: &std::path::Path,
         ms: &MsMeta,
-        axes: [(Axis, DataColumn); 2],
+        axes: &[(Axis, DataColumn)],
         sel: &Selection,
         warnings: &mut Vec<String>,
     ) -> Result<Self> {
         let uses = |a: Axis| axes.iter().any(|&(x, _)| x == a);
         let mut vis: Vec<Column> = Vec::new();
-        for &(a, d) in &axes {
+        for &(a, d) in axes {
             for c in d.columns() {
                 if a.uses_vis() && !vis.contains(&c) {
                     vis.push(c);
@@ -408,12 +568,13 @@ mod tests {
         let mut xy: Vec<[f32; 2]> = points.iter().map(|&(x, y)| [(x - offset.0) as f32, (y - offset.1) as f32]).collect();
         xy.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
         Samples {
-            xy,
-            offset,
+            points: Points::Xy(xy),
+            offset: (offset.0, offset.1, 0.0),
             xrange: (0.0, 0.0),
             yrange: (0.0, 0.0),
             xaxis: Axis::Time,
             yaxis: Axis::Amp,
+            color: ColorBy::Density,
             xlabel: String::new(),
             ylabel: String::new(),
             title: String::new(),
@@ -429,6 +590,43 @@ mod tests {
         // 4 x 2 pixels over x in [t0, t0+4), y in [0, 2).
         let g = s.bin((t0, t0 + 4.0), (0.0, 2.0), 4, 2);
         // Row 0 is the top (y in [1, 2)), row 1 the bottom (y in [0, 1)).
-        assert_eq!(g, vec![0, 0, 0, 2, 1, 0, 0, 0]);
+        assert_eq!(g.counts, vec![0, 0, 0, 2, 1, 0, 0, 0]);
+    }
+
+    /// The fast in-memory binning (palette slots, offsets) must color pixels
+    /// exactly like the streaming PNG path (`Grid::add` on raw values).
+    #[test]
+    fn in_memory_color_matches_streaming() {
+        // (x, y, color value) for corr types RR=5, LL=8 and a continuous value.
+        let pts = [(0.5, 0.5, 5.0), (0.6, 0.5, 8.0), (1.5, 0.5, 8.0), (1.5, 1.5, 5.0)];
+        let cases = [
+            ColorBy::Categorical { axis: Axis::Corr, label: String::new(), values: vec![(5, "RR".into()), (8, "LL".into())] },
+            ColorBy::Continuous { axis: Axis::Amp, label: String::new(), range: (5.0, 8.0) },
+        ];
+        for color in cases {
+            let mut stream = Grid::new(2, 2, color.channels());
+            for &(x, y, c) in &pts {
+                stream.add((1 - y as usize) * 2 + x as usize, c, &color);
+            }
+            let offset = (pts[0].0, pts[0].1, pts[0].2);
+            let mut xyc: Vec<[f32; 3]> = pts
+                .iter()
+                .map(|&(x, y, c)| {
+                    let cv = match &color {
+                        ColorBy::Categorical { values, .. } => color::palette_slot(c as i64, values[0].0) as f32,
+                        _ => (c - offset.2) as f32,
+                    };
+                    [(x - offset.0) as f32, (y - offset.1) as f32, cv]
+                })
+                .collect();
+            xyc.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+            let mut s = samples(&[(0.0, 0.0)]);
+            s.points = Points::Xyc(xyc);
+            s.offset = offset;
+            s.color = color.clone();
+            let mem = s.bin((0.0, 2.0), (0.0, 2.0), 2, 2);
+            assert_eq!(mem.counts, stream.counts);
+            assert_eq!(color.rgba(&mem), color.rgba(&stream));
+        }
     }
 }

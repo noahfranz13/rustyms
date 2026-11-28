@@ -31,6 +31,26 @@ rustyms my.ms --xaxis uvwave --yaxis amp --ydatacolumn corrected \
 
 Run `rustyms --help` for all options. Parameter names follow plotms.
 
+### Color axis
+
+By default pixels are colored by how many samples land in them. `--coloraxis`
+colors them by a third axis instead (any axis from the list below), with a
+legend beside the plot:
+
+```bash
+rustyms my.ms --xaxis uvdist --yaxis amp --coloraxis field
+rustyms my.ms --xaxis time --yaxis phase --ydatacolumn corrected --coloraxis amp
+```
+
+- **Category axes** (`scan`, `field`, `spw`, `corr`, `ant1`, `ant2`,
+  `observation`, `intent`, `feed1`, `feed2`, `flag`, `flagrow`): each value
+  gets a color (10 colors, repeated), and a pixel shows the count-weighted
+  blend of the categories in it, so overlaps show as mixed colors.
+- **Other axes** (`time`, `amp`, `freq`, `uvdist`, `chan`, `baseline`, …): a
+  pixel shows the mean value of its samples on the viridis colormap.
+- A visibility color axis (`amp`, `phase`, …) uses `--ydatacolumn`.
+- Sparse pixels are drawn fainter, so the density stays visible.
+
 ### Interactive window
 
 ```bash
@@ -38,7 +58,7 @@ rustyms my.ms --gui --xaxis uvdist --yaxis amp
 ```
 
 `--gui` opens a window instead of writing a PNG, pre-filled from the other
-flags. The side panel has the axes, data columns and selection fields; press
+flags. The side panel has the axes, data columns, color axis and selection fields; press
 **Plot** (or Enter) to load. Controls: scroll to zoom, drag to pan,
 right-drag to box-zoom, double-click to reset.
 

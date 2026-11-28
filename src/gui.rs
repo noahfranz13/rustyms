@@ -7,6 +7,7 @@
 
 use crate::axis::{AXIS_NAMES, Axis};
 use crate::datacol::DATACOLUMN_NAMES;
+use crate::color::{ColorBy, viridis_lut};
 use crate::{PlotRequest, Progress, Samples, plot};
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
 use egui_plot::{CoordinatesFormatter, Corner, GridMark, Plot, PlotBounds, PlotImage, PlotPoint};
@@ -69,8 +70,8 @@ impl Binner {
                     v = newer;
                 }
                 let t0 = Instant::now();
-                let counts = samples.bin(v.x, v.y, v.w, v.h);
-                let rgba = plot::colorize(counts, v.w, v.h, (samples.xaxis, v.x), (samples.yaxis, v.y));
+                let grid = samples.bin(v.x, v.y, v.w, v.h);
+                let rgba = plot::colorize(grid, (samples.xaxis, v.x), (samples.yaxis, v.y), &samples.color);
                 let image = ColorImage::from_rgba_unmultiplied([v.w, v.h], rgba.as_flattened());
                 *result.lock().unwrap() = Some(Binned { view: v, image, millis: t0.elapsed().as_secs_f64() * 1e3 });
                 ctx.request_repaint();
@@ -188,7 +189,15 @@ impl App {
                 ui.add_enabled_ui(uses_vis, |ui| combo(ui, &format!("{label}dc"), dc, &DATACOLUMN_NAMES));
                 ui.end_row();
             }
+            ui.label("Color by");
+            if f.coloraxis.trim().is_empty() {
+                f.coloraxis = "none".into();
+            }
+            let choices: Vec<&str> = std::iter::once("none").chain(AXIS_NAMES).collect();
+            combo(ui, "coloraxis", &mut f.coloraxis, &choices);
+            ui.end_row();
         });
+        ui.small("A visibility color axis (amp, phase, …) uses the Y column.");
 
         ui.separator();
         ui.strong("Data selection");
@@ -239,6 +248,7 @@ impl App {
             ui.colored_label(Color32::from_rgb(220, 60, 60), e);
         }
         if let Some(s) = &self.shown {
+            legend(ui, &s.samples.color);
             for w in &s.samples.warnings {
                 ui.colored_label(Color32::from_rgb(220, 160, 30), format!("warning: {w}"));
             }
@@ -313,6 +323,49 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
         });
         egui::CentralPanel::default_margins().show(ui, |ui| self.plot_area(ui));
+    }
+}
+
+/// Colorbar or category swatches for the current color axis.
+fn legend(ui: &mut egui::Ui, color: &ColorBy) {
+    let swatch = |ui: &mut egui::Ui, c: [u8; 3]| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(12.0), egui::Sense::hover());
+        ui.painter().rect_filled(r, 2.0, Color32::from_rgb(c[0], c[1], c[2]));
+    };
+    match color {
+        ColorBy::Density => {}
+        ColorBy::Continuous { axis, label, range } => {
+            ui.separator();
+            ui.strong(label);
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(260.0), 14.0), egui::Sense::hover());
+            let lut = viridis_lut();
+            let n = 64;
+            for i in 0..n {
+                let c = lut[i * 255 / (n - 1)];
+                let x0 = rect.left() + rect.width() * i as f32 / n as f32;
+                let seg = egui::Rect::from_min_max(egui::pos2(x0, rect.top()), egui::pos2(x0 + rect.width() / n as f32 + 0.5, rect.bottom()));
+                ui.painter().rect_filled(seg, 0.0, Color32::from_rgb(c[0], c[1], c[2]));
+            }
+            let fmt = plot::formatter(*axis);
+            ui.horizontal(|ui| {
+                ui.label(fmt(&range.0));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(fmt(&range.1)));
+            });
+        }
+        ColorBy::Categorical { label, values, .. } => {
+            ui.separator();
+            ui.strong(label);
+            const MAX: usize = 40;
+            for (v, name) in values.iter().take(MAX) {
+                ui.horizontal(|ui| {
+                    swatch(ui, color.category_color(*v));
+                    ui.label(name);
+                });
+            }
+            if values.len() > MAX {
+                ui.label(format!("… {} more", values.len() - MAX));
+            }
+        }
     }
 }
 

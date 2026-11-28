@@ -4,13 +4,14 @@ use rustyms::{PlotRequest, Samples};
 use std::time::Instant;
 
 fn main() -> Result<()> {
-    let vis = std::env::args().nth(1).expect("usage: bench_bin <ms>");
+    let vis = std::env::args().nth(1).expect("usage: bench_bin <ms> [coloraxis]");
     let req = PlotRequest {
         vis: vis.into(),
         xaxis: "uvdist".into(),
         yaxis: "amp".into(),
         xdatacolumn: "data".into(),
         ydatacolumn: "data".into(),
+        coloraxis: std::env::args().nth(2).unwrap_or_default(),
         selection: Default::default(),
         plotfile: "unused.png".into(),
         width: 0,
@@ -25,7 +26,7 @@ fn main() -> Result<()> {
         for _ in 0..3 {
             let t0 = Instant::now();
             let counts = s.bin(x, yr, 1600, 1000);
-            let n: u64 = counts.iter().map(|&c| c as u64).sum();
+            let n: u64 = counts.counts.iter().map(|&c| c as u64).sum();
             println!("bin {name} 1600x1000: {:6.1} ms ({n} in view)", t0.elapsed().as_secs_f64() * 1e3);
         }
     }

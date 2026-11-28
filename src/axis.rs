@@ -136,6 +136,13 @@ impl Axis {
         )
     }
 
+    /// Axes with few distinct values, colored by category rather than on a
+    /// continuous colormap. (Chan, Baseline and Row are discrete but can have
+    /// thousands of values, so they get a colormap.)
+    pub fn is_categorical(self) -> bool {
+        self.is_discrete() && !matches!(self, Axis::Chan | Axis::Baseline | Axis::Row)
+    }
+
     pub fn label(self, dc: DataColumn) -> String {
         use Axis::*;
         let base = match self {
