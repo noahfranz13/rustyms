@@ -1,94 +1,118 @@
-//! rustyms prototype: rasterized amplitude vs. uv-distance plot of a Measurement Set.
-//!
-//! Instead of drawing every visibility as a point (plotms), we bin all unflagged
-//! samples into a pixel grid and color each pixel by log(count).
+//! rustyms command-line interface. Parameter names follow plotms.
 
-use anyhow::{Context, Result};
-use plotters::prelude::*;
-use plotters::style::colors::colormaps::ViridisRGB;
-use rubbl_casatables::{Complex, Table, TableOpenMode};
+use anyhow::Result;
+use clap::Parser;
+use rustyms::select::SelectionArgs;
+use rustyms::{PlotRequest, plot};
+use std::path::PathBuf;
 use std::time::Instant;
 
-const FONT: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+/// Fast density plots of CASA Measurement Sets.
+///
+/// Axis, data column and selection names follow plotms, e.g.
+///   rustyms my.ms --xaxis uvwave --yaxis amp --ydatacolumn corrected --spw 0:10~50 --antenna 'ea01&ea02'
+#[derive(Parser)]
+#[command(version, verbatim_doc_comment)]
+struct Cli {
+    /// Measurement Set to plot
+    vis: PathBuf,
 
-fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let ms = args.next().context("usage: rustyms <ms> [out.png]")?;
-    let out = args.next().unwrap_or_else(|| "amp_uvdist.png".into());
+    /// X axis: time, uvdist, uvwave, u/v/w, uwave/vwave/wwave, freq, chan, scan, field, spw, corr,
+    /// ant1, ant2, baseline, row, interval, observation, intent, feed1, feed2, amp, phase, real,
+    /// imag, wt, wtamp, wtsp, sigma, sigmasp, flag, flagrow
+    #[arg(long, default_value = "time")]
+    xaxis: String,
+    /// Y axis (same choices as --xaxis)
+    #[arg(long, default_value = "amp")]
+    yaxis: String,
 
-    let font: &'static [u8] = Box::leak(std::fs::read(FONT).context(FONT)?.into_boxed_slice());
-    plotters::style::register_font("sans-serif", FontStyle::Normal, font)
-        .map_err(|_| anyhow::anyhow!("bad font {FONT}"))?;
+    /// Data column for a visibility x axis: data, corrected, model, corrected-model,
+    /// data-model, corrected/model, data/model (append _scalar or _vector)
+    #[arg(long, default_value = "data")]
+    xdatacolumn: String,
+    /// Data column for a visibility y axis (same choices as --xdatacolumn)
+    #[arg(long, default_value = "data")]
+    ydatacolumn: String,
 
-    let t_all = Instant::now();
-    let mut t = Table::open(&ms, TableOpenMode::Read)?;
-    let nrow = t.n_rows();
+    /// Fields by ID or name, e.g. 0,2 or 3C286 or J1*
+    #[arg(long, default_value = "")]
+    field: String,
+    /// Spectral windows and channels, e.g. 0,1 or 0:10~50;60~100
+    #[arg(long, default_value = "")]
+    spw: String,
+    /// Time range, e.g. 12:00:00~12:30:00 or 2026/01/01/12:00:00+0:10:00
+    #[arg(long, default_value = "")]
+    timerange: String,
+    /// uv range, e.g. 0~1000 (m), <5km, 10~50klambda
+    #[arg(long, default_value = "")]
+    uvrange: String,
+    /// Antennas/baselines, e.g. ea01,ea02 or ea01&ea02 or !ea05
+    #[arg(long, default_value = "")]
+    antenna: String,
+    /// Scan numbers, e.g. 1~3,7
+    #[arg(long, default_value = "")]
+    scan: String,
+    /// Correlations, e.g. RR,LL
+    #[arg(long, default_value = "")]
+    correlation: String,
+    /// Array IDs
+    #[arg(long, default_value = "")]
+    array: String,
+    /// Observation IDs
+    #[arg(long, default_value = "")]
+    observation: String,
+    /// Scan intents by STATE ID or OBS_MODE glob, e.g. *PHASE*
+    #[arg(long, default_value = "")]
+    intent: String,
+    /// Feed IDs (same syntax as --antenna)
+    #[arg(long, default_value = "")]
+    feed: String,
 
-    // uv-distance (meters) per row.
-    let t0 = Instant::now();
-    let mut uvdist = Vec::with_capacity(nrow as usize);
-    for r in 0..nrow {
-        let uvw: Vec<f64> = t.get_cell_as_vec("UVW", r)?;
-        uvdist.push((uvw[0] * uvw[0] + uvw[1] * uvw[1]).sqrt());
-    }
-    let xmax = uvdist.iter().cloned().fold(0.0, f64::max);
-    println!("read UVW:           {:.2}s", t0.elapsed().as_secs_f64());
-
-    // Pass 1: amplitude range of unflagged data, so no point falls off the plot.
-    let t0 = Instant::now();
-    let mut ymax = 0f32;
-    for_each_unflagged(&mut t, nrow, |_, amp| ymax = ymax.max(amp))?;
-    println!("pass 1 (amp range): {:.2}s", t0.elapsed().as_secs_f64());
-
-    let root = BitMapBackend::new(&out, (1200, 800)).into_drawing_area();
-    root.fill(&WHITE)?;
-    let mut chart = ChartBuilder::on(&root)
-        .caption(format!("{}: DATA", ms.trim_end_matches('/').rsplit('/').next().unwrap()), ("sans-serif", 20))
-        .margin(15)
-        .x_label_area_size(50)
-        .y_label_area_size(70)
-        .build_cartesian_2d(0.0..xmax, 0.0..ymax as f64)?;
-    chart.configure_mesh().disable_mesh().x_desc("UV distance (m)").y_desc("Amplitude").draw()?;
-
-    // Pass 2: bin into a grid matching the plot area's pixels.
-    let t0 = Instant::now();
-    let (w, h) = chart.plotting_area().dim_in_pixel();
-    let mut counts = vec![0u32; (w * h) as usize];
-    let (sx, sy) = ((w - 1) as f64 / xmax, (h - 1) as f64 / ymax as f64);
-    let mut nvis = 0u64;
-    for_each_unflagged(&mut t, nrow, |r, amp| {
-        let px = (uvdist[r as usize] * sx) as u32;
-        let py = (h - 1) - (amp as f64 * sy) as u32; // row 0 is the top
-        counts[(py * w + px) as usize] += 1;
-        nvis += 1;
-    })?;
-    println!("pass 2 (binning):   {:.2}s  ({nvis} unflagged samples)", t0.elapsed().as_secs_f64());
-
-    // Color by log(count); empty pixels stay white.
-    let lmax = (*counts.iter().max().unwrap_or(&1) as f64).ln_1p();
-    let mut rgb = Vec::with_capacity(counts.len() * 3);
-    for &c in &counts {
-        let col = if c == 0 { WHITE } else { ViridisRGB::get_color_normalized((c as f64).ln_1p(), 0.0, lmax) };
-        rgb.extend_from_slice(&[col.0, col.1, col.2]);
-    }
-    let img = BitMapElement::with_owned_buffer((0.0, ymax as f64), (w, h), rgb).context("raster size")?;
-    chart.draw_series(std::iter::once(img))?;
-    root.present()?;
-
-    println!("total:              {:.2}s  -> {out}", t_all.elapsed().as_secs_f64());
-    Ok(())
+    /// Output PNG [default: <yaxis>_vs_<xaxis>.png]
+    #[arg(long)]
+    plotfile: Option<PathBuf>,
+    /// Image width in pixels
+    #[arg(long, default_value_t = 1200)]
+    width: u32,
+    /// Image height in pixels
+    #[arg(long, default_value_t = 800)]
+    height: u32,
 }
 
-/// Call `f(row, amplitude)` for every unflagged sample in the DATA column.
-fn for_each_unflagged(t: &mut Table, nrow: u64, mut f: impl FnMut(u64, f32)) -> Result<()> {
-    for r in 0..nrow {
-        let data: Vec<Complex<f32>> = t.get_cell_as_vec("DATA", r)?;
-        let flag: Vec<bool> = t.get_cell_as_vec("FLAG", r)?;
-        for (d, &fl) in data.iter().zip(&flag) {
-            if !fl {
-                f(r, (d.re * d.re + d.im * d.im).sqrt()); // much faster than d.norm() (hypot)
-            }
-        }
+fn main() -> Result<()> {
+    let c = Cli::parse();
+    let plotfile = c.plotfile.unwrap_or_else(|| format!("{}_vs_{}.png", c.yaxis, c.xaxis).replace(['/', '*'], "_").into());
+    let req = PlotRequest {
+        vis: c.vis,
+        xaxis: c.xaxis,
+        yaxis: c.yaxis,
+        xdatacolumn: c.xdatacolumn,
+        ydatacolumn: c.ydatacolumn,
+        selection: SelectionArgs {
+            field: c.field,
+            spw: c.spw,
+            timerange: c.timerange,
+            uvrange: c.uvrange,
+            antenna: c.antenna,
+            scan: c.scan,
+            correlation: c.correlation,
+            array: c.array,
+            observation: c.observation,
+            intent: c.intent,
+            feed: c.feed,
+        },
+        plotfile,
+        width: c.width,
+        height: c.height,
+    };
+
+    let t0 = Instant::now();
+    let s = plot(&req)?;
+    for w in &s.warnings {
+        eprintln!("warning: {w}");
     }
+    println!("plotted {} samples in {:.2}s -> {}", s.nsamples, t0.elapsed().as_secs_f64(), req.plotfile.display());
+    println!("x range: [{}, {}]", s.xrange.0, s.xrange.1);
+    println!("y range: [{}, {}]", s.yrange.0, s.yrange.1);
     Ok(())
 }
