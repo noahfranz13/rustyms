@@ -49,6 +49,13 @@ pub enum Axis {
     WWave,
 }
 
+/// Canonical names of all supported axes, in menu order.
+pub const AXIS_NAMES: [&str; 35] = [
+    "time", "scan", "field", "spw", "chan", "freq", "corr", "ant1", "ant2", "baseline", "row", "interval",
+    "observation", "intent", "feed1", "feed2", "amp", "phase", "real", "imag", "wt", "wtamp", "wtsp", "sigma",
+    "sigmasp", "flag", "flagrow", "uvdist", "uvwave", "u", "v", "w", "uwave", "vwave", "wwave",
+];
+
 impl Axis {
     pub fn parse(s: &str) -> Result<Self> {
         use Axis::*;
@@ -268,6 +275,9 @@ mod tests {
         assert_eq!(Axis::parse("wt*amp").unwrap(), Axis::WtAmp);
         assert!(Axis::parse("parang").unwrap_err().to_string().contains("not supported"));
         assert!(Axis::parse("bogus").is_err());
+        for name in AXIS_NAMES {
+            assert!(Axis::parse(name).is_ok(), "{name}");
+        }
     }
 
     #[test]

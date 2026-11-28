@@ -5,6 +5,7 @@ use crate::ms::{corr_name, mjd_sec_to_date_time};
 use anyhow::{Context, Result, anyhow};
 use plotters::prelude::*;
 use plotters::style::colors::colormaps::ViridisRGB;
+use rayon::prelude::*;
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -47,24 +48,40 @@ pub fn render(
         .draw()?;
 
     let (w, h) = chart.plotting_area().dim_in_pixel();
-    let mut counts = fill(w, h)?;
-    // Discrete axes put each value in a single pixel column/row; widen those
-    // (display only) so they're visible: up to ±3 px, under a third of the gap.
-    let spread = |a: &AxisFrame, px: u32| match a.axis.is_discrete() {
-        true => ((0.3 * px as f64 / (a.range.1 - a.range.0)) as usize).min(3),
-        false => 0,
-    };
-    dilate(&mut counts, w as usize, h as usize, spread(x, w), spread(y, h));
-    let lmax = (*counts.iter().max().unwrap_or(&1) as f64).ln_1p();
-    let mut rgb = Vec::with_capacity(counts.len() * 3);
-    for &c in &counts {
-        let col = if c == 0 { WHITE } else { ViridisRGB::get_color_normalized((c as f64).ln_1p(), 0.0, lmax) };
-        rgb.extend_from_slice(&[col.0, col.1, col.2]);
-    }
+    let counts = fill(w, h)?;
+    let rgba = colorize(counts, w as usize, h as usize, (x.axis, x.range), (y.axis, y.range));
+    let rgb = rgba.iter().flat_map(|p| if p[3] == 0 { [255, 255, 255] } else { [p[0], p[1], p[2]] }).collect();
     let img = BitMapElement::with_owned_buffer((x.range.0, y.range.1), (w, h), rgb).context("raster size")?;
     chart.draw_series(std::iter::once(img))?;
     root.present()?;
     Ok(())
+}
+
+/// Turn per-pixel counts covering the view `x` x `y` into RGBA pixels colored
+/// by log(count); empty pixels are transparent.
+pub(crate) fn colorize(mut counts: Vec<u32>, w: usize, h: usize, x: (Axis, (f64, f64)), y: (Axis, (f64, f64))) -> Vec<[u8; 4]> {
+    // Discrete axes put each value in a single pixel column/row; widen those
+    // (display only) so they're visible: up to ±3 px, under a third of the gap.
+    let spread = |(axis, r): (Axis, (f64, f64)), px: usize| match axis.is_discrete() {
+        true => ((0.3 * px as f64 / (r.1 - r.0)) as usize).min(3),
+        false => 0,
+    };
+    dilate(&mut counts, w, h, spread(x, w), spread(y, h));
+    let lmax = (*counts.par_iter().max().unwrap_or(&1) as f64).ln_1p();
+    // A lookup table: interpolating the colormap per pixel is slow.
+    let lut: Vec<[u8; 4]> = (0..256)
+        .map(|i| {
+            let c = ViridisRGB::get_color_normalized(i as f64, 0.0, 255.0);
+            [c.0, c.1, c.2, 255]
+        })
+        .collect();
+    counts
+        .par_iter()
+        .map(|&c| match c {
+            0 => [0, 0, 0, 0],
+            _ => lut[(((c as f64).ln_1p() / lmax * 255.0).round() as usize).min(255)],
+        })
+        .collect()
 }
 
 /// Max filter over ±kx columns and ±ky rows.
@@ -88,7 +105,7 @@ fn dilate(counts: &mut [u32], w: usize, h: usize, kx: usize, ky: usize) {
 }
 
 /// Tick labels: clock time for Time, names for Corr, integers only for discrete axes.
-fn formatter(axis: Axis) -> Box<dyn Fn(&f64) -> String> {
+pub(crate) fn formatter(axis: Axis) -> Box<dyn Fn(&f64) -> String> {
     let near_int = |v: f64| (v - v.round()).abs() < 1e-6;
     match axis {
         Axis::Time => Box::new(|v| mjd_sec_to_date_time(*v).1),

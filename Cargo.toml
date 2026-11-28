@@ -7,6 +7,9 @@ default-run = "rustyms"
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+eframe = "0.37.0"
+egui_plot = "0.38.0"
 ndarray = "0.17.2"
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "ab_glyph", "colormaps", "full_palette"] }
+rayon = "1.12.0"
 rubbl_casatables = "0.10.0"

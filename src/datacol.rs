@@ -30,6 +30,12 @@ impl Column {
     }
 }
 
+/// Canonical names of all supported data columns, in menu order.
+pub const DATACOLUMN_NAMES: [&str; 11] = [
+    "data", "corrected", "model", "corrected-model", "corrected-model_scalar", "data-model", "data-model_scalar",
+    "corrected/model", "corrected/model_scalar", "data/model", "data/model_scalar",
+];
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
     Sub,

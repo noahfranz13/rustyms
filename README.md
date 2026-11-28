@@ -27,6 +27,23 @@ rustyms my.ms --xaxis uvwave --yaxis amp --ydatacolumn corrected \
 
 Run `rustyms --help` for all options. Parameter names follow plotms.
 
+### Interactive window
+
+```bash
+rustyms my.ms --gui --xaxis uvdist --yaxis amp
+```
+
+`--gui` opens a window instead of writing a PNG, pre-filled from the other
+flags. The side panel has the axes, data columns and selection fields; press
+**Plot** (or Enter) to load. Controls: scroll to zoom, drag to pan,
+right-drag to box-zoom, double-click to reset.
+
+The selected samples are loaded into memory once (8 bytes per sample, sorted
+by x). Each zoom or pan re-bins only the visible samples on all cores, in the
+background, while the previous image stretches to the new view. On the 259M-sample
+benchmark MS, the first plot appears after about 6 s (plotms: 72.5 s), and
+each zoom step re-draws in about 80–140 ms on a 12-core laptop CPU.
+
 **Axes:** `scan`, `field`, `time`, `interval`, `spw`, `chan`, `freq`, `corr`,
 `ant1`, `ant2`, `baseline`, `row`, `observation`, `intent`, `feed1`, `feed2`,
 `amp`, `phase`, `real`, `imag`, `wt`, `wtamp`, `wtsp`, `sigma`, `sigmasp`,
@@ -51,8 +68,8 @@ Flagged data is not plotted, unless an axis is `flag` or `flagrow`.
 - Axes that need coordinate conversions (`azimuth`, `elevation`, `hourang`,
   `parang`, `vel`, the `ant-*` axes), plus `antenna`, calibration-table axes
   and ephemeris axes
-- `float` data column (FLOAT_DATA), averaging, iteration, interactive GUI and
-  flagging
+- `float` data column (FLOAT_DATA), averaging, iteration, flagging, and
+  exporting from the GUI
 - Frequency-based spw selection and TaQL (`msselect`)
 - Calibration tables
 
@@ -69,4 +86,5 @@ python3 tests/verify.py target/release/rustyms /path/to/test.ms
 against casatools. Row selection comes from casacore's own MSSelection; plotted sample
 counts must match exactly and data ranges to float32 precision.
 
-`bench/` has the I/O and plotms timing scripts.
+`bench/` has the I/O and plotms timing scripts. `cargo run --release --bin
+bench_bin <ms>` times loading samples and re-binning them, as the GUI does.

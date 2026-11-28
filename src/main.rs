@@ -77,6 +77,10 @@ struct Cli {
     /// Image height in pixels
     #[arg(long, default_value_t = 800)]
     height: u32,
+
+    /// Open an interactive window (zoom, pan, change axes and selection) instead of writing a PNG
+    #[arg(long)]
+    gui: bool,
 }
 
 fn main() -> Result<()> {
@@ -106,6 +110,9 @@ fn main() -> Result<()> {
         height: c.height,
     };
 
+    if c.gui {
+        return rustyms::gui::run(req);
+    }
     let t0 = Instant::now();
     let s = plot(&req)?;
     for w in &s.warnings {
