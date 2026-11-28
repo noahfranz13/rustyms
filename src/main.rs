@@ -2,7 +2,9 @@
 
 use anyhow::Result;
 use clap::Parser;
+use rustyms::average::AvgArgs;
 use rustyms::color::ColorBy;
+use rustyms::iter::IterArgs;
 use rustyms::select::SelectionArgs;
 use rustyms::{PlotRequest, plot};
 use std::path::PathBuf;
@@ -75,7 +77,48 @@ struct Cli {
     #[arg(long, default_value = "")]
     feed: String,
 
-    /// Output PNG [default: <yaxis>_vs_<xaxis>.png]
+    /// Average over this many seconds (within scans and fields unless --avgscan/--avgfield)
+    #[arg(long, default_value = "", help_heading = "Averaging")]
+    avgtime: String,
+    /// Average this many channels together
+    #[arg(long, default_value = "", help_heading = "Averaging")]
+    avgchannel: String,
+    /// With --avgtime, average across scan boundaries
+    #[arg(long, help_heading = "Averaging")]
+    avgscan: bool,
+    /// With --avgtime, average across field boundaries
+    #[arg(long, help_heading = "Averaging")]
+    avgfield: bool,
+    /// Average matching channel numbers across spectral windows
+    #[arg(long, help_heading = "Averaging")]
+    avgspw: bool,
+    /// Average amplitudes/phases instead of complex values (scalar averaging)
+    #[arg(long, help_heading = "Averaging")]
+    scalar: bool,
+
+    /// Make one plot panel per value of: scan, field, spw, baseline, antenna, time, corr
+    #[arg(long, default_value = "none", help_heading = "Iteration")]
+    iteraxis: String,
+    /// Panel rows per page
+    #[arg(long, default_value_t = 1, help_heading = "Iteration")]
+    gridrows: usize,
+    /// Panel columns per page
+    #[arg(long, default_value_t = 1, help_heading = "Iteration")]
+    gridcols: usize,
+    /// Give all panels the same x range
+    #[arg(long, help_heading = "Iteration")]
+    xselfscale: bool,
+    /// Give all panels the same y range
+    #[arg(long, help_heading = "Iteration")]
+    yselfscale: bool,
+    /// Draw the x axis only on the bottom panel of each column (needs --xselfscale)
+    #[arg(long, help_heading = "Iteration")]
+    xsharedaxis: bool,
+    /// Draw the y axis only on the left panel of each row (needs --yselfscale)
+    #[arg(long, help_heading = "Iteration")]
+    ysharedaxis: bool,
+
+    /// Output PNG; with several pages, _1, _2, ... are appended (zero-padded) [default: <yaxis>_vs_<xaxis>.png]
     #[arg(long)]
     plotfile: Option<PathBuf>,
     /// Image width in pixels
@@ -113,6 +156,23 @@ fn main() -> Result<()> {
             intent: c.intent,
             feed: c.feed,
         },
+        averaging: AvgArgs {
+            avgtime: c.avgtime,
+            avgchannel: c.avgchannel,
+            avgscan: c.avgscan,
+            avgfield: c.avgfield,
+            avgspw: c.avgspw,
+            scalar: c.scalar,
+        },
+        iteration: IterArgs {
+            iteraxis: c.iteraxis,
+            gridrows: c.gridrows,
+            gridcols: c.gridcols,
+            xselfscale: c.xselfscale,
+            yselfscale: c.yselfscale,
+            xsharedaxis: c.xsharedaxis,
+            ysharedaxis: c.ysharedaxis,
+        },
         plotfile,
         width: c.width,
         height: c.height,
@@ -126,7 +186,12 @@ fn main() -> Result<()> {
     for w in &s.warnings {
         eprintln!("warning: {w}");
     }
-    println!("plotted {} samples in {:.2}s -> {}", s.nsamples, t0.elapsed().as_secs_f64(), req.plotfile.display());
+    let files = match s.files.as_slice() {
+        [one] => one.display().to_string(),
+        many => format!("{} files: {} ... {}", many.len(), many[0].display(), many[many.len() - 1].display()),
+    };
+    let panels = if s.npanels > 1 { format!(" in {} panels", s.npanels) } else { String::new() };
+    println!("plotted {} samples{panels} in {:.2}s -> {files}", s.nsamples, t0.elapsed().as_secs_f64());
     println!("x range: [{}, {}]", s.xrange.0, s.xrange.1);
     println!("y range: [{}, {}]", s.yrange.0, s.yrange.1);
     match &s.color {

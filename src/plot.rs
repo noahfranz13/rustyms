@@ -2,10 +2,13 @@
 
 use crate::axis::Axis;
 use crate::color::{ColorBy, Grid, viridis_lut};
+use crate::iter::Layout;
 use crate::ms::{corr_name, mjd_sec_to_date_time};
 use anyhow::{Context, Result, anyhow};
+use plotters::coord::Shift;
+use plotters::coord::types::RangedCoordf64;
 use plotters::prelude::*;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 const FONTS: [&str; 2] =
@@ -20,20 +23,83 @@ pub struct AxisFrame {
     pub range: (f64, f64),
 }
 
-/// Draw the frame, then call `fill(width, height)` for the binned grid of the
-/// plotting area (row 0 at the top) and draw it colored by `color`.
-pub fn render(
-    path: &Path,
+/// One plot panel: its title and axes.
+pub struct PanelSpec {
+    pub title: String,
+    pub x: AxisFrame,
+    pub y: AxisFrame,
+}
+
+type Area<'a> = DrawingArea<BitMapBackend<'a>, Shift>;
+type Chart<'a, 'b> = ChartContext<'a, BitMapBackend<'b>, Cartesian2d<RangedCoordf64, RangedCoordf64>>;
+
+/// Draw `panels` laid out `layout.rows` x `layout.cols` per page, one PNG per
+/// page (`plotfile`, or `<stem>_<n>.<ext>` when there are several pages).
+/// `fill` gets each panel's plotting-area size and returns its binned grid
+/// (row 0 at the top), which is drawn colored by `color`.
+pub fn render_pages(
+    plotfile: &Path,
     size: (u32, u32),
-    title: &str,
-    x: &AxisFrame,
-    y: &AxisFrame,
+    page_title: Option<&str>,
+    layout: &Layout,
+    panels: &[PanelSpec],
     color: &ColorBy,
-    fill: impl FnOnce(u32, u32) -> Result<Grid>,
-) -> Result<()> {
+    fill: impl FnOnce(&[(u32, u32)]) -> Result<Vec<Grid>>,
+) -> Result<Vec<PathBuf>> {
     register_font()?;
-    let root = BitMapBackend::new(path, size).into_drawing_area();
-    root.fill(&WHITE)?;
+    let per_page = layout.per_page();
+    let pages: Vec<&[PanelSpec]> = panels.chunks(per_page).collect();
+    let paths = page_paths(plotfile, pages.len());
+
+    // Lay each page out once on a scratch buffer to learn the plotting-area
+    // sizes the binning needs; drawing for real repeats the same layout.
+    let mut scratch = vec![0u8; size.0 as usize * size.1 as usize * 3];
+    let mut dims = Vec::with_capacity(panels.len());
+    for page in &pages {
+        let root = BitMapBackend::with_buffer(&mut scratch, size).into_drawing_area();
+        let (cells, _) = split_page(&root, size, page_title, layout, color)?;
+        for (slot, p) in page.iter().enumerate() {
+            dims.push(build_chart(&cells[slot], p, layout, slot, page.len())?.plotting_area().dim_in_pixel());
+        }
+    }
+
+    let mut grids = fill(&dims)?.into_iter();
+    for (page, path) in pages.iter().zip(&paths) {
+        let root = BitMapBackend::new(path, size).into_drawing_area();
+        root.fill(&WHITE)?;
+        let (cells, legend) = split_page(&root, size, page_title, layout, color)?;
+        for (slot, p) in page.iter().enumerate() {
+            let mut chart = build_chart(&cells[slot], p, layout, slot, page.len())?;
+            let (show_x, show_y) = layout.shows_axes(slot, page.len());
+            let (xfmt, yfmt) = (formatter(p.x.axis), formatter(p.y.axis));
+            // Fewer ticks in grid panels so labels (e.g. clock times) don't collide.
+            let (nx, ny) = if layout.per_page() > 1 { (4, 6) } else { (10, 10) };
+            let mut mesh = chart.configure_mesh();
+            mesh.disable_mesh().x_label_formatter(&xfmt).y_label_formatter(&yfmt);
+            if show_x { mesh.x_desc(&p.x.label).x_labels(nx) } else { mesh.x_labels(0) };
+            if show_y { mesh.y_desc(&p.y.label).y_labels(ny) } else { mesh.y_labels(0) };
+            mesh.draw()?;
+
+            let (w, h) = chart.plotting_area().dim_in_pixel();
+            let grid = grids.next().context("missing grid")?;
+            let rgba = colorize(grid, (p.x.axis, p.x.range), (p.y.axis, p.y.range), color);
+            // Composite onto the white background.
+            let over_white = |c: u8, a: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
+            let rgb = rgba.iter().flat_map(|q| [over_white(q[0], q[3]), over_white(q[1], q[3]), over_white(q[2], q[3])]).collect();
+            let img = BitMapElement::with_owned_buffer((p.x.range.0, p.y.range.1), (w, h), rgb).context("raster size")?;
+            chart.draw_series(std::iter::once(img))?;
+        }
+        if let Some(area) = legend {
+            let h = area.dim_in_pixel().1.saturating_sub(110).max(50);
+            draw_legend(&area, color, h)?;
+        }
+        root.present()?;
+    }
+    Ok(paths)
+}
+
+/// The page's panel cells (row-major) and the legend strip, if any.
+fn split_page<'a>(root: &Area<'a>, size: (u32, u32), title: Option<&str>, layout: &Layout, color: &ColorBy) -> Result<(Vec<Area<'a>>, Option<Area<'a>>)> {
     let (main, legend) = match color {
         ColorBy::Density => (root.clone(), None),
         _ => {
@@ -41,34 +107,44 @@ pub fn render(
             (m, Some(l))
         }
     };
-    let mut chart = ChartBuilder::on(&main)
-        .caption(title, ("sans-serif", 20))
-        .margin(15)
-        .x_label_area_size(50)
-        .y_label_area_size(80)
-        .build_cartesian_2d(x.range.0..x.range.1, y.range.0..y.range.1)?;
-    let (xfmt, yfmt) = (formatter(x.axis), formatter(y.axis));
-    chart
-        .configure_mesh()
-        .disable_mesh()
-        .x_desc(&x.label)
-        .y_desc(&y.label)
-        .x_label_formatter(&xfmt)
-        .y_label_formatter(&yfmt)
-        .draw()?;
+    let main = match title {
+        Some(t) => main.titled(t, ("sans-serif", 22))?,
+        None => main,
+    };
+    Ok((main.split_evenly((layout.rows, layout.cols)), legend))
+}
 
-    let (w, h) = chart.plotting_area().dim_in_pixel();
-    let rgba = colorize(fill(w, h)?, (x.axis, x.range), (y.axis, y.range), color);
-    // Composite onto the white background.
-    let over_white = |c: u8, a: u8| ((c as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
-    let rgb = rgba.iter().flat_map(|p| [over_white(p[0], p[3]), over_white(p[1], p[3]), over_white(p[2], p[3])]).collect();
-    let img = BitMapElement::with_owned_buffer((x.range.0, y.range.1), (w, h), rgb).context("raster size")?;
-    chart.draw_series(std::iter::once(img))?;
-    if let Some(area) = legend {
-        draw_legend(&area, color, h)?;
+/// Chart for panel `slot` of a page of `count` panels. Grids use smaller
+/// text and margins; shared axes get no label area.
+fn build_chart<'a, 'b>(area: &'a Area<'b>, p: &PanelSpec, layout: &Layout, slot: usize, count: usize) -> Result<Chart<'a, 'b>> {
+    let grid = layout.per_page() > 1;
+    let (show_x, show_y) = layout.shows_axes(slot, count);
+    let chart = ChartBuilder::on(area)
+        .caption(&p.title, ("sans-serif", if grid { 15 } else { 20 }))
+        .margin(if grid { 8 } else { 15 })
+        .x_label_area_size(match (show_x, grid) {
+            (false, _) => 0,
+            (true, true) => 40,
+            (true, false) => 50,
+        })
+        .y_label_area_size(match (show_y, grid) {
+            (false, _) => 0,
+            (true, true) => 65,
+            (true, false) => 80,
+        })
+        .build_cartesian_2d(p.x.range.0..p.x.range.1, p.y.range.0..p.y.range.1)?;
+    Ok(chart)
+}
+
+/// `plot.png` for one page; `plot_01.png`, `plot_02.png`, ... for several.
+fn page_paths(plotfile: &Path, n: usize) -> Vec<PathBuf> {
+    if n <= 1 {
+        return vec![plotfile.to_path_buf()];
     }
-    root.present()?;
-    Ok(())
+    let stem = plotfile.file_stem().map_or("plot".into(), |s| s.to_string_lossy().into_owned());
+    let ext = plotfile.extension().map_or("png".into(), |e| e.to_string_lossy().into_owned());
+    let width = n.to_string().len();
+    (1..=n).map(|i| plotfile.with_file_name(format!("{stem}_{i:0width$}.{ext}"))).collect()
 }
 
 /// A colorbar (continuous) or a list of category swatches beside the plot.

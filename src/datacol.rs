@@ -111,6 +111,17 @@ impl DataColumn {
         }
     }
 
+    /// Like [`Self::eval`], for one averaged value per column (indexed by `Column as usize`).
+    pub fn eval_c64(self, v: &[Complex<f64>; 3], f: impl Fn(Complex<f64>) -> f64) -> f64 {
+        let get = |c: Column| v[c as usize];
+        let combine = |x: f64, o: Op, y: f64| if o == Op::Sub { x - y } else { x / y };
+        match self {
+            DataColumn::Single(a) => f(get(a)),
+            DataColumn::Vector(a, o, b) => f(if o == Op::Sub { get(a) - get(b) } else { get(a) / get(b) }),
+            DataColumn::Scalar(a, o, b) => combine(f(get(a)), o, f(get(b))),
+        }
+    }
+
     /// Apply `f` (amp, phase, real or imag) to sample `i`, combining columns as needed.
     /// `vis` is indexed by `Column as usize`.
     #[inline]

@@ -3,14 +3,16 @@
 //! The selected samples are loaded into memory once. Every zoom or pan
 //! re-bins them into the visible pixels on a background thread (in parallel),
 //! while the previous image is stretched to the new view so interaction never
-//! waits on the re-binning.
+//! waits on the re-binning. With iteration, each page shows a grid of panels.
 
 use crate::axis::{AXIS_NAMES, Axis};
-use crate::datacol::DATACOLUMN_NAMES;
 use crate::color::{ColorBy, viridis_lut};
+use crate::datacol::DATACOLUMN_NAMES;
+use crate::iter::ITERAXIS_NAMES;
 use crate::{PlotRequest, Progress, Samples, plot};
-use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{self, Color32, ColorImage, Id, TextureHandle, TextureOptions, Vec2};
 use egui_plot::{CoordinatesFormatter, Corner, GridMark, Plot, PlotBounds, PlotImage, PlotPoint};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -37,9 +39,10 @@ pub fn run(req: PlotRequest) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-/// A view of the data: plot bounds plus the pixel size to bin into.
+/// A view of one panel: which panel, its plot bounds, and the pixel size to bin into.
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct View {
+    panel: usize,
     x: (f64, f64),
     y: (f64, f64),
     w: usize,
@@ -52,29 +55,33 @@ struct Binned {
     millis: f64,
 }
 
-/// Re-bins on a background thread. Only the latest requested view is
-/// computed; older requests that piled up meanwhile are skipped.
+/// Re-bins on a background thread, per on-screen slot. Only the latest
+/// requested view of each slot is computed; older ones are skipped.
 struct Binner {
-    tx: mpsc::Sender<View>,
-    out: Arc<Mutex<Option<Binned>>>,
+    tx: mpsc::Sender<(usize, View)>,
+    out: Arc<Mutex<HashMap<usize, Binned>>>,
 }
 
 impl Binner {
     fn new(samples: Arc<Samples>, ctx: egui::Context) -> Self {
-        let (tx, rx) = mpsc::channel::<View>();
-        let out = Arc::new(Mutex::new(None));
+        let (tx, rx) = mpsc::channel::<(usize, View)>();
+        let out = Arc::new(Mutex::new(HashMap::new()));
         let result = out.clone();
         thread::spawn(move || {
-            while let Ok(mut v) = rx.recv() {
-                while let Ok(newer) = rx.try_recv() {
-                    v = newer;
+            while let Ok((slot, v)) = rx.recv() {
+                let mut pending = HashMap::from([(slot, v)]);
+                while let Ok((slot, v)) = rx.try_recv() {
+                    pending.insert(slot, v);
                 }
-                let t0 = Instant::now();
-                let grid = samples.bin(v.x, v.y, v.w, v.h);
-                let rgba = plot::colorize(grid, (samples.xaxis, v.x), (samples.yaxis, v.y), &samples.color);
-                let image = ColorImage::from_rgba_unmultiplied([v.w, v.h], rgba.as_flattened());
-                *result.lock().unwrap() = Some(Binned { view: v, image, millis: t0.elapsed().as_secs_f64() * 1e3 });
-                ctx.request_repaint();
+                for (slot, v) in pending {
+                    let t0 = Instant::now();
+                    let grid = samples.bin(v.panel, v.x, v.y, v.w, v.h);
+                    let rgba = plot::colorize(grid, (samples.xaxis, v.x), (samples.yaxis, v.y), &samples.color);
+                    let image = ColorImage::from_rgba_unmultiplied([v.w, v.h], rgba.as_flattened());
+                    let millis = t0.elapsed().as_secs_f64() * 1e3;
+                    result.lock().unwrap().insert(slot, Binned { view: v, image, millis });
+                    ctx.request_repaint();
+                }
             }
         });
         Binner { tx, out }
@@ -87,15 +94,30 @@ struct Loading {
     started: Instant,
 }
 
-/// Loaded data and its current on-screen image.
+/// Loaded data and the on-screen images of the current page's panels.
 struct Shown {
     samples: Arc<Samples>,
     binner: Binner,
-    texture: Option<(TextureHandle, View)>,
-    requested: Option<View>,
+    page: usize,
+    /// Per slot on the page: latest image and the view it shows.
+    textures: HashMap<usize, (TextureHandle, View)>,
+    requested: HashMap<usize, View>,
     reset_view: bool,
     load_secs: f64,
     bin_millis: f64,
+}
+
+impl Shown {
+    fn pages(&self) -> usize {
+        self.samples.panels().len().div_ceil(self.samples.layout.per_page()).max(1)
+    }
+
+    fn go_to_page(&mut self, page: usize) {
+        self.page = page;
+        self.textures.clear();
+        self.requested.clear();
+        self.reset_view = true;
+    }
 }
 
 struct App {
@@ -129,8 +151,9 @@ impl App {
                     self.shown = Some(Shown {
                         binner: Binner::new(samples.clone(), ctx.clone()),
                         samples,
-                        texture: None,
-                        requested: None,
+                        page: 0,
+                        textures: HashMap::new(),
+                        requested: HashMap::new(),
                         reset_view: true,
                         load_secs: l.started.elapsed().as_secs_f64(),
                         bin_millis: 0.0,
@@ -145,21 +168,29 @@ impl App {
                 Err(mpsc::TryRecvError::Disconnected) => self.loading = None,
             }
         }
-        if let Some(s) = &mut self.shown
-            && let Some(b) = s.binner.out.lock().unwrap().take()
-        {
-            s.bin_millis = b.millis;
-            match &mut s.texture {
-                Some((tex, view)) => {
-                    tex.set(b.image, TextureOptions::NEAREST);
-                    *view = b.view;
+        if let Some(s) = &mut self.shown {
+            let first = s.page * s.samples.layout.per_page();
+            let results: Vec<(usize, Binned)> = s.binner.out.lock().unwrap().drain().collect();
+            for (slot, b) in results {
+                if b.view.panel != first + slot {
+                    continue; // from a page that's no longer shown
                 }
-                None => s.texture = Some((ctx.load_texture("density", b.image, TextureOptions::NEAREST), b.view)),
+                s.bin_millis = b.millis;
+                match s.textures.get_mut(&slot) {
+                    Some((tex, view)) => {
+                        tex.set(b.image, TextureOptions::NEAREST);
+                        *view = b.view;
+                    }
+                    None => {
+                        let tex = ctx.load_texture(format!("density{slot}"), b.image, TextureOptions::NEAREST);
+                        s.textures.insert(slot, (tex, b.view));
+                    }
+                }
             }
-        }
-        if let Some(s) = &self.shown {
+            let panels = s.samples.panels().len();
+            let panels = if panels > 1 { format!(" · {panels} panels") } else { String::new() };
             self.status = format!(
-                "{} samples · loaded in {:.1} s · re-binned in {:.0} ms",
+                "{} samples{panels} · loaded in {:.1} s · re-binned in {:.0} ms",
                 group_digits(s.samples.len()),
                 s.load_secs,
                 s.bin_millis
@@ -223,6 +254,50 @@ impl App {
         });
 
         ui.separator();
+        ui.strong("Averaging");
+        let a = &mut f.averaging;
+        egui::Grid::new("averaging").num_columns(2).show(ui, |ui| {
+            ui.label("time (s)");
+            ui.add(egui::TextEdit::singleline(&mut a.avgtime).desired_width(f32::INFINITY));
+            ui.end_row();
+            ui.label("channels");
+            ui.add(egui::TextEdit::singleline(&mut a.avgchannel).desired_width(f32::INFINITY));
+            ui.end_row();
+        });
+        ui.horizontal_wrapped(|ui| {
+            let timed = !a.avgtime.trim().is_empty();
+            ui.add_enabled(timed, egui::Checkbox::new(&mut a.avgscan, "across scans"));
+            ui.add_enabled(timed, egui::Checkbox::new(&mut a.avgfield, "across fields"));
+            ui.checkbox(&mut a.avgspw, "across spws");
+            ui.checkbox(&mut a.scalar, "scalar");
+        });
+
+        ui.separator();
+        ui.strong("Iteration");
+        let it = &mut f.iteration;
+        if it.iteraxis.trim().is_empty() {
+            it.iteraxis = "none".into();
+        }
+        egui::Grid::new("iteration").num_columns(2).show(ui, |ui| {
+            ui.label("iterate over");
+            let choices: Vec<&str> = std::iter::once("none").chain(ITERAXIS_NAMES).collect();
+            combo(ui, "iteraxis", &mut it.iteraxis, &choices);
+            ui.end_row();
+            ui.label("grid");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut it.gridrows).range(1..=8).suffix(" rows"));
+                ui.add(egui::DragValue::new(&mut it.gridcols).range(1..=8).suffix(" cols"));
+            });
+            ui.end_row();
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut it.xselfscale, "same x range");
+            ui.checkbox(&mut it.yselfscale, "same y range");
+            ui.add_enabled(it.xselfscale, egui::Checkbox::new(&mut it.xsharedaxis, "shared x axis"));
+            ui.add_enabled(it.yselfscale, egui::Checkbox::new(&mut it.ysharedaxis, "shared y axis"));
+        });
+
+        ui.separator();
         ui.horizontal(|ui| {
             let plot_clicked = ui.add_enabled(self.loading.is_none(), egui::Button::new("Plot")).clicked();
             if plot_clicked || (self.loading.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
@@ -264,56 +339,131 @@ impl App {
             return;
         };
         let samples = s.samples.clone();
-        let (full_x, full_y) = samples.padded_ranges();
-        let full = PlotBounds::from_min_max([full_x.0, full_y.0], [full_x.1, full_y.1]);
         ui.vertical_centered(|ui| ui.heading(&samples.title));
+        if samples.iterating {
+            let pages = s.pages();
+            ui.horizontal(|ui| {
+                if ui.add_enabled(s.page > 0, egui::Button::new("◀ Prev")).clicked() {
+                    s.go_to_page(s.page - 1);
+                }
+                ui.label(format!("Page {} of {pages}", s.page + 1));
+                if ui.add_enabled(s.page + 1 < pages, egui::Button::new("Next ▶")).clicked() {
+                    s.go_to_page(s.page + 1);
+                }
+            });
+        }
 
-        let (xfmt, yfmt) = (plot::formatter(samples.xaxis), plot::formatter(samples.yaxis));
-        let (xhover, yhover) = (plot::formatter(samples.xaxis), plot::formatter(samples.yaxis));
+        let layout = samples.layout;
+        let first = s.page * layout.per_page();
+        let count = layout.per_page().min(samples.panels().len().saturating_sub(first));
         let reset = std::mem::take(&mut s.reset_view);
-        let texture = s.texture.as_ref().map(|(t, v)| (t.id(), *v));
-        let view = Plot::new("density")
-            .x_axis_label(&samples.xlabel)
-            .y_axis_label(&samples.ylabel)
-            .x_axis_formatter(move |m: GridMark, _| xfmt(&m.value))
-            .y_axis_formatter(move |m: GridMark, _| yfmt(&m.value))
-            .coordinates_formatter(
-                Corner::LeftBottom,
-                CoordinatesFormatter::new(move |p, _| format!("x: {}\ny: {}", xhover(&p.x), yhover(&p.y))),
-            )
-            .show_grid(false)
-            .allow_scroll(false) // the wheel zooms instead (below)
-            .allow_double_click_reset(false) // resets to the image, not the data
-            .show(ui, |pui| {
-                let response = pui.response().clone();
-                if reset || response.double_clicked() {
-                    pui.set_plot_bounds(full);
+        let spacing = ui.spacing().item_spacing;
+        let avail = ui.available_size();
+        let cell = Vec2::new(
+            (avail.x - spacing.x * (layout.cols - 1) as f32) / layout.cols as f32,
+            (avail.y - spacing.y * (layout.rows - 1) as f32) / layout.rows as f32,
+        );
+        // Linked axes keep self-scaled panels zoomed together.
+        let link = (samples.iterating && (samples.xselfscale || samples.yselfscale))
+            .then(|| (Id::unique(("rustyms-link", s.page)), [samples.xselfscale, samples.yselfscale]));
+        let mut views = Vec::new();
+        for row in 0..layout.rows {
+            ui.horizontal(|ui| {
+                for col in 0..layout.cols {
+                    let slot = row * layout.cols + col;
+                    if slot >= count {
+                        ui.allocate_space(cell);
+                        continue;
+                    }
+                    let texture = s.textures.get(&slot).map(|(t, v)| (t.id(), *v));
+                    ui.allocate_ui(cell, |ui| {
+                        ui.set_min_size(cell);
+                        ui.vertical(|ui| {
+                            let panel = first + slot;
+                            if samples.iterating {
+                                ui.vertical_centered(|ui| ui.strong(&samples.panels()[panel].label));
+                            }
+                            let size = Vec2::new(cell.x, ui.available_height());
+                            let axes = layout.shows_axes(slot, count);
+                            views.push((slot, panel_plot(ui, &samples, panel, slot, size, axes, link, texture, reset)));
+                        });
+                    });
                 }
-                let scroll = pui.ctx().input(|i| i.smooth_scroll_delta.y);
-                if response.hovered() && scroll != 0.0 {
-                    pui.zoom_bounds_around_hovered(Vec2::splat((scroll * 0.003).exp()));
-                }
-                if let Some((id, v)) = texture {
-                    let center = PlotPoint::new((v.x.0 + v.x.1) / 2.0, (v.y.0 + v.y.1) / 2.0);
-                    let size = Vec2::new((v.x.1 - v.x.0) as f32, (v.y.1 - v.y.0) as f32);
-                    pui.image(PlotImage::new("density", id, center, size));
-                }
-                let b = pui.plot_bounds();
-                let px = *pui.transform().frame() * pui.ctx().pixels_per_point();
-                View {
-                    x: (b.min()[0], b.max()[0]),
-                    y: (b.min()[1], b.max()[1]),
-                    w: px.width().round() as usize,
-                    h: px.height().round() as usize,
-                }
-            })
-            .inner;
-
-        if view.w > 0 && view.h > 0 && view.x.1 > view.x.0 && view.y.1 > view.y.0 && s.requested != Some(view) {
-            let _ = s.binner.tx.send(view);
-            s.requested = Some(view);
+            });
+        }
+        for (slot, view) in views {
+            if view.w > 0 && view.h > 0 && view.x.1 > view.x.0 && view.y.1 > view.y.0 && s.requested.get(&slot) != Some(&view) {
+                let _ = s.binner.tx.send((slot, view));
+                s.requested.insert(slot, view);
+            }
         }
     }
+}
+
+/// One panel's plot. Returns the view it currently shows.
+#[allow(clippy::too_many_arguments)]
+fn panel_plot(
+    ui: &mut egui::Ui,
+    samples: &Samples,
+    panel: usize,
+    slot: usize,
+    size: Vec2,
+    (show_x, show_y): (bool, bool),
+    link: Option<(Id, [bool; 2])>,
+    texture: Option<(egui::TextureId, View)>,
+    reset: bool,
+) -> View {
+    let (full_x, full_y) = samples.panel_ranges(panel);
+    let full = PlotBounds::from_min_max([full_x.0, full_y.0], [full_x.1, full_y.1]);
+    let (xfmt, yfmt) = (plot::formatter(samples.xaxis), plot::formatter(samples.yaxis));
+    let (xhover, yhover) = (plot::formatter(samples.xaxis), plot::formatter(samples.yaxis));
+    let mut p = Plot::new(("density", slot))
+        .width(size.x)
+        .height(size.y)
+        .x_axis_formatter(move |m: GridMark, _| xfmt(&m.value))
+        .y_axis_formatter(move |m: GridMark, _| yfmt(&m.value))
+        .coordinates_formatter(
+            Corner::LeftBottom,
+            CoordinatesFormatter::new(move |p, _| format!("x: {}\ny: {}", xhover(&p.x), yhover(&p.y))),
+        )
+        .show_axes([show_x, show_y])
+        .show_grid(false)
+        .allow_scroll(false) // the wheel zooms instead (below)
+        .allow_double_click_reset(false); // would reset to the image, not the data
+    if show_x {
+        p = p.x_axis_label(&samples.xlabel);
+    }
+    if show_y {
+        p = p.y_axis_label(&samples.ylabel);
+    }
+    if let Some((id, axes)) = link {
+        p = p.link_axis(id, axes);
+    }
+    p.show(ui, |pui| {
+        let response = pui.response().clone();
+        if reset || response.double_clicked() {
+            pui.set_plot_bounds(full);
+        }
+        let scroll = pui.ctx().input(|i| i.smooth_scroll_delta.y);
+        if response.hovered() && scroll != 0.0 {
+            pui.zoom_bounds_around_hovered(Vec2::splat((scroll * 0.003).exp()));
+        }
+        if let Some((id, v)) = texture {
+            let center = PlotPoint::new((v.x.0 + v.x.1) / 2.0, (v.y.0 + v.y.1) / 2.0);
+            let size = Vec2::new((v.x.1 - v.x.0) as f32, (v.y.1 - v.y.0) as f32);
+            pui.image(PlotImage::new("density", id, center, size));
+        }
+        let b = pui.plot_bounds();
+        let px = *pui.transform().frame() * pui.ctx().pixels_per_point();
+        View {
+            panel,
+            x: (b.min()[0], b.max()[0]),
+            y: (b.min()[1], b.max()[1]),
+            w: px.width().round() as usize,
+            h: px.height().round() as usize,
+        }
+    })
+    .inner
 }
 
 impl eframe::App for App {

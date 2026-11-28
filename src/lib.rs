@@ -5,23 +5,27 @@
 //! binned into the plot's pixel grid. Each pixel is colored by log(count), or
 //! by a third "color axis".
 
+pub mod average;
 pub mod axis;
 pub mod color;
 pub mod datacol;
 pub mod gui;
+pub mod iter;
 pub mod ms;
 mod plot;
 pub mod select;
 
 use anyhow::{Result, bail};
+use average::{AvgArgs, Averaging};
 use axis::{Axis, RowData, value};
 use color::{ColorBy, Grid};
 use datacol::{Column, DataColumn};
+use iter::{IterArgs, IterAxis, Layout};
 use ms::MsMeta;
 use rayon::prelude::*;
 use rubbl_casatables::{Table, TableOpenMode};
 use select::{Selection, SelectionArgs};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
@@ -36,6 +40,8 @@ pub struct PlotRequest {
     /// Axis to color pixels by; "" or "none" colors by density.
     pub coloraxis: String,
     pub selection: SelectionArgs,
+    pub averaging: AvgArgs,
+    pub iteration: IterArgs,
     pub plotfile: PathBuf,
     pub width: u32,
     pub height: u32,
@@ -48,6 +54,9 @@ pub struct PlotSummary {
     pub yrange: (f64, f64),
     pub color: ColorBy,
     pub warnings: Vec<String>,
+    /// Number of plot panels (iteration values) and the PNG files written.
+    pub npanels: usize,
+    pub files: Vec<PathBuf>,
 }
 
 /// Rows scanned so far and the total, for progress reporting.
@@ -66,6 +75,33 @@ fn extend(r: &mut Range, v: f64) {
     *r = (r.0.min(v), r.1.max(v));
 }
 
+/// Maps iteration keys to panel indices, caching the last lookup because
+/// consecutive samples usually belong to the same panel.
+#[derive(Default)]
+struct PanelIndex {
+    map: HashMap<i64, usize>,
+    keys: Vec<i64>,
+    last: Option<(i64, usize)>,
+}
+
+impl PanelIndex {
+    /// The panel for `key`, adding it if new (then the bool is true).
+    fn index(&mut self, key: i64) -> (usize, bool) {
+        if let Some((k, i)) = self.last
+            && k == key
+        {
+            return (i, false);
+        }
+        let n = self.keys.len();
+        let i = *self.map.entry(key).or_insert(n);
+        if i == n {
+            self.keys.push(key);
+        }
+        self.last = Some((key, i));
+        (i, i == n)
+    }
+}
+
 /// A validated plot request: parsed axes, data columns, selection, and an open reader.
 struct Plan {
     ms: MsMeta,
@@ -79,6 +115,9 @@ struct Plan {
     sel: Selection,
     reader: RowReader,
     include_flagged: bool,
+    avg: Option<Averaging>,
+    iter: Option<IterAxis>,
+    layout: Layout,
     warnings: Vec<String>,
 }
 
@@ -104,23 +143,73 @@ impl Plan {
         let sel = Selection::new(&req.selection, &ms)?;
         let mut axes = vec![(xaxis, xdc), (yaxis, ydc)];
         axes.extend(caxis.map(|a| (a, cdc)));
-        let reader = RowReader::new(&req.vis, &ms, &axes, &sel, &mut warnings)?;
+
+        let avg = Averaging::parse(&req.averaging)?;
+        if let Some(a) = &avg {
+            axes.iter().try_for_each(|&(axis, _)| a.check_axis(axis))?;
+        }
+        let iter = IterAxis::parse(&req.iteration.iteraxis)?;
+        if iter == Some(IterAxis::Spw) && avg.is_some_and(|a| a.spw) {
+            bail!("can't iterate over spw while averaging over spw");
+        }
+        let layout = Layout::new(&req.iteration, iter.is_some(), &mut warnings);
+
+        let reader = RowReader::new(&req.vis, &ms, &axes, &sel, avg.as_ref(), &mut warnings)?;
         let include_flagged = axes.iter().any(|(a, _)| a.uses_flag_values());
-        Ok(Plan { ms, xaxis, yaxis, caxis, xdc, ydc, cdc, sel, reader, include_flagged, warnings })
+        Ok(Plan { ms, xaxis, yaxis, caxis, xdc, ydc, cdc, sel, reader, include_flagged, avg, iter, layout, warnings })
     }
 
-    /// Call `f(x, y, c)` for every selected sample whose values are finite.
-    /// `c` is the color-axis value (0 without a color axis).
-    fn for_each_xyc(&mut self, progress: Option<&Progress>, mut f: impl FnMut(f64, f64, f64)) -> Result<()> {
-        let Plan { ms, xaxis, yaxis, caxis, xdc, ydc, cdc, sel, reader, include_flagged, .. } = self;
-        let (xaxis, yaxis, caxis, xdc, ydc, cdc, ms) = (*xaxis, *yaxis, *caxis, *xdc, *ydc, *cdc, &*ms);
-        for_each_sample(reader, ms, sel, *include_flagged, progress, |row, ch, p| {
-            let (x, y) = (value(xaxis, xdc, ms, row, ch, p), value(yaxis, ydc, ms, row, ch, p));
-            let c = caxis.map_or(0.0, |a| value(a, cdc, ms, row, ch, p));
+    /// Call `f(x, y, c, key)` for every plotted sample (averaged, if
+    /// averaging is on) whose values are finite. `c` is the color-axis value
+    /// (0 without a color axis) and `key` the iteration value (0 without
+    /// iteration). With antenna iteration a baseline's samples are passed
+    /// once for each of its two antennas.
+    fn for_each_point(&mut self, progress: Option<&Progress>, mut f: impl FnMut(f64, f64, f64, i64)) -> Result<()> {
+        let Plan { ms, xaxis, yaxis, caxis, xdc, ydc, cdc, sel, reader, include_flagged, avg, iter, .. } = self;
+        let (xaxis, yaxis, caxis, xdc, ydc, cdc, ms, iter) = (*xaxis, *yaxis, *caxis, *xdc, *ydc, *cdc, &*ms, *iter);
+        let nant = ms.nant();
+        let mut emit = |x: f64, y: f64, c: f64, keys: (i64, Option<i64>)| {
             if x.is_finite() && y.is_finite() && c.is_finite() {
-                f(x, y, c);
+                f(x, y, c, keys.0);
+                if let Some(k) = keys.1 {
+                    f(x, y, c, k);
+                }
             }
-        })
+        };
+        match avg {
+            None => for_each_sample(reader, ms, sel, *include_flagged, progress, |row, ch, p| {
+                let (x, y) = (value(xaxis, xdc, ms, row, ch, p), value(yaxis, ydc, ms, row, ch, p));
+                let c = caxis.map_or(0.0, |a| value(a, cdc, ms, row, ch, p));
+                let r = row.r;
+                let keys = iter.map_or((0, None), |it| {
+                    let corr = ms.pol_corr_types[ms.pol_of_row(r)][p];
+                    it.keys(nant, ms.scan[r], ms.field[r], row.spw, ms.ant1[r], ms.ant2[r], ms.time[r], corr)
+                });
+                emit(x, y, c, keys);
+            }),
+            Some(avg) => {
+                let mut axes = vec![(xaxis, xdc), (yaxis, ydc)];
+                axes.extend(caxis.map(|a| (a, cdc)));
+                average::for_each_averaged(reader, ms, sel, *include_flagged, progress, avg, &axes, |pt| {
+                    let (x, y) = (pt.value(0, xaxis, xdc), pt.value(1, yaxis, ydc));
+                    let c = caxis.map_or(0.0, |a| pt.value(2, a, cdc));
+                    let r = pt.row();
+                    let keys = iter.map_or((0, None), |it| {
+                        it.keys(nant, ms.scan[r], ms.field[r], pt.spw(), ms.ant1[r], ms.ant2[r], pt.time(), pt.corr_type)
+                    });
+                    emit(x, y, c, keys);
+                })
+            }
+        }
+    }
+
+    /// Axis label, noting averaged channels.
+    fn axis_label(&self, axis: Axis, dc: DataColumn, range: Range) -> String {
+        if axis == Axis::Chan && self.avg.is_some_and(|a| a.chan > 1) {
+            "Average Channel".into()
+        } else {
+            axis_label(axis, dc, range)
+        }
     }
 
     /// Upper bound on the number of samples, from the row-level selection.
@@ -139,7 +228,7 @@ impl Plan {
         match self.caxis {
             None => ColorBy::Density,
             Some(axis) => {
-                let label = axis_label(axis, self.cdc, crange);
+                let label = self.axis_label(axis, self.cdc, crange);
                 if axis.is_categorical() {
                     ColorBy::Categorical { axis, label, values: self.categories(axis) }
                 } else {
@@ -197,7 +286,7 @@ impl Plan {
 
     /// Axis labels and plot title for the given data ranges.
     fn labels(&self, xr: Range, yr: Range, color: &ColorBy) -> (String, String, String) {
-        let (xl, yl) = (axis_label(self.xaxis, self.xdc, xr), axis_label(self.yaxis, self.ydc, yr));
+        let (xl, yl) = (self.axis_label(self.xaxis, self.xdc, xr), self.axis_label(self.yaxis, self.ydc, yr));
         let short = |l: &str| l.split(" (").next().unwrap_or(l).to_string();
         let mut title = format!("{} vs. {}", short(&yl), short(&xl));
         if let ColorBy::Continuous { label, .. } | ColorBy::Categorical { label, .. } = color {
@@ -207,16 +296,26 @@ impl Plan {
     }
 }
 
-/// Make a PNG plot, streaming through the MS twice so memory use stays small.
+/// Make PNG plot(s), streaming through the MS twice so memory use stays
+/// small. With iteration there's one panel per iteration value, laid out
+/// `gridrows` x `gridcols` per page, one PNG file per page.
 pub fn plot(req: &PlotRequest) -> Result<PlotSummary> {
     let mut plan = Plan::new(req)?;
 
-    // Pass 1: data ranges, so no sample falls outside the plot.
+    // Pass 1: data ranges, overall and per panel, so no sample falls outside its plot.
     let (mut xr, mut yr, mut cr, mut n) = (EMPTY, EMPTY, EMPTY, 0u64);
-    plan.for_each_xyc(None, |x, y, c| {
+    let mut index = PanelIndex::default();
+    let mut ranges: Vec<(Range, Range)> = Vec::new();
+    plan.for_each_point(None, |x, y, c, key| {
         extend(&mut xr, x);
         extend(&mut yr, y);
         extend(&mut cr, c);
+        let (i, new) = index.index(key);
+        if new {
+            ranges.push((EMPTY, EMPTY));
+        }
+        extend(&mut ranges[i].0, x);
+        extend(&mut ranges[i].1, y);
         n += 1;
     })?;
     if n == 0 {
@@ -225,22 +324,49 @@ pub fn plot(req: &PlotRequest) -> Result<PlotSummary> {
 
     let color = plan.color_by(cr);
     let (xlabel, ylabel, title) = plan.labels(xr, yr, &color);
-    let xf = plot::AxisFrame { axis: plan.xaxis, label: xlabel, range: pad(xr, plan.xaxis) };
-    let yf = plot::AxisFrame { axis: plan.yaxis, label: ylabel, range: pad(yr, plan.yaxis) };
+    let mut order: Vec<usize> = (0..index.keys.len()).collect();
+    order.sort_by_key(|&i| index.keys[i]);
+    let it = &req.iteration;
+    let specs: Vec<plot::PanelSpec> = order
+        .iter()
+        .map(|&i| {
+            let (pxr, pyr) = ranges[i];
+            let xrange = if plan.iter.is_none() || it.xselfscale { xr } else { pxr };
+            let yrange = if plan.iter.is_none() || it.yselfscale { yr } else { pyr };
+            plot::PanelSpec {
+                title: plan.iter.map_or_else(|| title.clone(), |a| a.label(index.keys[i], &plan.ms)),
+                x: plot::AxisFrame { axis: plan.xaxis, label: xlabel.clone(), range: pad(xrange, plan.xaxis) },
+                y: plot::AxisFrame { axis: plan.yaxis, label: ylabel.clone(), range: pad(yrange, plan.yaxis) },
+            }
+        })
+        .collect();
+    let page_title = plan.iter.is_some().then_some(title.as_str());
 
-    // Pass 2: bin into the plotting area's pixels.
-    plot::render(&req.plotfile, (req.width, req.height), &title, &xf, &yf, &color, |w, h| {
-        let mut grid = Grid::new(w as usize, h as usize, color.channels());
-        let (sx, sy) = (w as f64 / (xf.range.1 - xf.range.0), h as f64 / (yf.range.1 - yf.range.0));
-        plan.for_each_xyc(None, |x, y, c| {
-            let px = (((x - xf.range.0) * sx) as u32).min(w - 1);
-            let py = (h - 1) - (((y - yf.range.0) * sy) as u32).min(h - 1);
-            grid.add((py * w + px) as usize, c, &color);
+    // Pass 2: bin into each panel's plotting-area pixels.
+    let layout = plan.layout;
+    let files = plot::render_pages(&req.plotfile, (req.width, req.height), page_title, &layout, &specs, &color, |dims| {
+        let mut panel_of = PanelIndex::default();
+        order.iter().for_each(|&i| {
+            panel_of.index(index.keys[i]);
+        });
+        let mut grids: Vec<Grid> = dims.iter().map(|&(w, h)| Grid::new(w as usize, h as usize, color.channels())).collect();
+        let scales: Vec<(f64, f64, f64, f64)> = specs
+            .iter()
+            .zip(dims)
+            .map(|(s, &(w, h))| (s.x.range.0, w as f64 / (s.x.range.1 - s.x.range.0), s.y.range.0, h as f64 / (s.y.range.1 - s.y.range.0)))
+            .collect();
+        plan.for_each_point(None, |x, y, c, key| {
+            let (i, _) = panel_of.index(key);
+            let (x0, sx, y0, sy) = scales[i];
+            let (w, h) = (grids[i].w, grids[i].h);
+            let px = (((x - x0) * sx) as usize).min(w - 1);
+            let py = (h - 1) - (((y - y0) * sy) as usize).min(h - 1);
+            grids[i].add(py * w + px, c, &color);
         })?;
-        Ok(grid)
+        Ok(grids)
     })?;
 
-    Ok(PlotSummary { nsamples: n, xrange: xr, yrange: yr, color, warnings: plan.warnings })
+    Ok(PlotSummary { nsamples: n, xrange: xr, yrange: yr, color, warnings: plan.warnings, npanels: specs.len(), files })
 }
 
 /// Sample values as f32 offsets: (x, y), or (x, y, color) with a color axis.
@@ -249,14 +375,58 @@ enum Points {
     Xyc(Vec<[f32; 3]>),
 }
 
+impl Points {
+    fn new(with_color: bool) -> Self {
+        if with_color { Points::Xyc(Vec::new()) } else { Points::Xy(Vec::new()) }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Points::Xy(v) => v.len(),
+            Points::Xyc(v) => v.len(),
+        }
+    }
+
+    /// Sort by x, in parallel (`par`) or on the calling thread.
+    fn sort(&mut self, par: bool) {
+        let by_x = |a: &[f32], b: &[f32]| a[0].total_cmp(&b[0]);
+        match (self, par) {
+            (Points::Xy(v), true) => v.par_sort_unstable_by(|a, b| by_x(a, b)),
+            (Points::Xy(v), false) => v.sort_unstable_by(|a, b| by_x(a, b)),
+            (Points::Xyc(v), true) => v.par_sort_unstable_by(|a, b| by_x(a, b)),
+            (Points::Xyc(v), false) => v.sort_unstable_by(|a, b| by_x(a, b)),
+        }
+    }
+}
+
+/// One plot panel: the samples of one iteration value (or all of them).
+pub struct Panel {
+    pub key: i64,
+    /// e.g. "Scan: 3"; empty without iteration.
+    pub label: String,
+    points: Points,
+    pub xrange: Range,
+    pub yrange: Range,
+}
+
+impl Panel {
+    pub fn len(&self) -> usize {
+        self.points.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 /// All selected samples held in memory, for fast re-binning when zooming.
 ///
 /// Values are stored as f32 offsets from the first sample (8 bytes per sample,
 /// 12 with a color axis) without losing precision on large values like TIME.
-/// Samples are sorted by x, so a zoomed view only visits the samples inside
-/// its x range.
+/// Each panel's samples are sorted by x, so a zoomed view only visits the
+/// samples inside its x range.
 pub struct Samples {
-    points: Points,
+    panels: Vec<Panel>,
     offset: (f64, f64, f64),
     pub xrange: Range,
     pub yrange: Range,
@@ -267,6 +437,10 @@ pub struct Samples {
     pub ylabel: String,
     pub title: String,
     pub warnings: Vec<String>,
+    pub iterating: bool,
+    pub layout: Layout,
+    pub xselfscale: bool,
+    pub yselfscale: bool,
 }
 
 impl Samples {
@@ -275,19 +449,28 @@ impl Samples {
         if let Some(p) = progress {
             p.total.store(plan.ms.nrow, Ordering::Relaxed);
         }
-        let cap = plan.max_samples();
-        let mut points = match plan.caxis {
-            None => Points::Xy(Vec::with_capacity(cap)),
-            Some(_) => Points::Xyc(Vec::with_capacity(cap)),
-        };
+        let with_color = plan.caxis.is_some();
         // For a categorical color axis, store each sample's palette slot
         // instead of its value, so binning needs no per-sample arithmetic.
         let first_category = plan.caxis.filter(|a| a.is_categorical()).map(|a| plan.categories(a).first().map_or(0, |c| c.0));
+        let mut index = PanelIndex::default();
+        let mut panels: Vec<(Points, Range, Range)> = Vec::new();
+        if plan.iter.is_none() && plan.avg.is_none() {
+            // A single panel of known maximum size.
+            let cap = plan.max_samples();
+            panels.push((if with_color { Points::Xyc(Vec::with_capacity(cap)) } else { Points::Xy(Vec::with_capacity(cap)) }, EMPTY, EMPTY));
+            index.index(0);
+        }
         let mut offset = None;
         let (mut xr, mut yr, mut cr) = (EMPTY, EMPTY, EMPTY);
-        plan.for_each_xyc(progress, |x, y, c| {
+        plan.for_each_point(progress, |x, y, c, key| {
             let (ox, oy, oc) = *offset.get_or_insert((x, y, c));
-            match &mut points {
+            let (i, new) = index.index(key);
+            if new {
+                panels.push((Points::new(with_color), EMPTY, EMPTY));
+            }
+            let panel = &mut panels[i];
+            match &mut panel.0 {
                 Points::Xy(v) => v.push([(x - ox) as f32, (y - oy) as f32]),
                 Points::Xyc(v) => {
                     let cv = match first_category {
@@ -297,6 +480,8 @@ impl Samples {
                     v.push([(x - ox) as f32, (y - oy) as f32, cv]);
                 }
             }
+            extend(&mut panel.1, x);
+            extend(&mut panel.2, y);
             extend(&mut xr, x);
             extend(&mut yr, y);
             extend(&mut cr, c);
@@ -305,14 +490,29 @@ impl Samples {
         if let Some(p) = progress {
             p.sorting.store(true, Ordering::Relaxed);
         }
-        match &mut points {
-            Points::Xy(v) => v.par_sort_unstable_by(|a, b| a[0].total_cmp(&b[0])),
-            Points::Xyc(v) => v.par_sort_unstable_by(|a, b| a[0].total_cmp(&b[0])),
+        // Many panels: sort them in parallel; few: sort each in parallel.
+        if panels.len() >= rayon::current_num_threads() {
+            panels.par_iter_mut().for_each(|p| p.0.sort(false));
+        } else {
+            panels.iter_mut().for_each(|p| p.0.sort(true));
         }
+
+        let mut panels: Vec<Panel> = panels
+            .into_iter()
+            .zip(&index.keys)
+            .map(|((points, xrange, yrange), &key)| Panel {
+                key,
+                label: plan.iter.map_or_else(String::new, |it| it.label(key, &plan.ms)),
+                points,
+                xrange,
+                yrange,
+            })
+            .collect();
+        panels.sort_by_key(|p| p.key);
         let color = plan.color_by(cr);
         let (xlabel, ylabel, title) = plan.labels(xr, yr, &color);
         Ok(Samples {
-            points,
+            panels,
             offset,
             xrange: xr,
             yrange: yr,
@@ -323,29 +523,39 @@ impl Samples {
             ylabel,
             title,
             warnings: plan.warnings,
+            iterating: plan.iter.is_some(),
+            layout: plan.layout,
+            xselfscale: req.iteration.xselfscale,
+            yselfscale: req.iteration.yselfscale,
         })
     }
 
+    /// Total samples over all panels.
     pub fn len(&self) -> usize {
-        match &self.points {
-            Points::Xy(v) => v.len(),
-            Points::Xyc(v) => v.len(),
-        }
+        self.panels.iter().map(Panel::len).sum()
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    /// The full data ranges, padded as in the PNG plots.
-    pub fn padded_ranges(&self) -> (Range, Range) {
-        (pad(self.xrange, self.xaxis), pad(self.yrange, self.yaxis))
+    pub fn panels(&self) -> &[Panel] {
+        &self.panels
     }
 
-    /// Bin the samples into a `w` x `h` grid covering `xr` x `yr` (row 0 at
-    /// the top), in parallel. Samples outside the view are skipped.
-    pub fn bin(&self, xr: Range, yr: Range, w: usize, h: usize) -> Grid {
-        match &self.points {
+    /// Panel `i`'s full (padded) plot ranges: its own data ranges, or the
+    /// overall ones with selfscale (or without iteration).
+    pub fn panel_ranges(&self, i: usize) -> (Range, Range) {
+        let p = &self.panels[i];
+        let x = if !self.iterating || self.xselfscale { self.xrange } else { p.xrange };
+        let y = if !self.iterating || self.yselfscale { self.yrange } else { p.yrange };
+        (pad(x, self.xaxis), pad(y, self.yaxis))
+    }
+
+    /// Bin panel `i`'s samples into a `w` x `h` grid covering `xr` x `yr`
+    /// (row 0 at the top), in parallel. Samples outside the view are skipped.
+    pub fn bin(&self, i: usize, xr: Range, yr: Range, w: usize, h: usize) -> Grid {
+        match &self.panels[i].points {
             Points::Xy(p) => self.bin_points(p, xr, yr, w, h),
             Points::Xyc(p) => self.bin_points(p, xr, yr, w, h),
         }
@@ -444,7 +654,7 @@ fn pad((lo, hi): (f64, f64), axis: Axis) -> (f64, f64) {
 }
 
 /// Reads the per-row cells the plot needs.
-struct RowReader {
+pub(crate) struct RowReader {
     table: Table,
     vis: Vec<Column>,
     weight: bool,
@@ -460,6 +670,7 @@ impl RowReader {
         ms: &MsMeta,
         axes: &[(Axis, DataColumn)],
         sel: &Selection,
+        avg: Option<&Averaging>,
         warnings: &mut Vec<String>,
     ) -> Result<Self> {
         let uses = |a: Axis| axes.iter().any(|&(x, _)| x == a);
@@ -479,18 +690,21 @@ impl RowReader {
         if uses(Axis::SigmaSp) && !has_sigmasp {
             warnings.push("SIGMA_SPECTRUM does not exist; plotting SIGMA instead".into());
         }
+        // Averaging weights: WEIGHT(_SPECTRUM) for corrected data, SIGMA(_SPECTRUM) otherwise.
+        let avg_corrected = avg.is_some() && vis.contains(&Column::Corrected);
+        let avg_raw = avg.is_some() && vis.iter().any(|&c| c != Column::Corrected);
         Ok(RowReader {
             table: Table::open(path, TableOpenMode::Read)?,
+            weight: uses(Axis::Wt) || uses(Axis::WtAmp) || (uses(Axis::WtSp) && !has_wtsp) || avg_corrected,
+            sigma: uses(Axis::Sigma) || (uses(Axis::SigmaSp) && !has_sigmasp) || avg_raw,
+            wtsp: has_wtsp && (uses(Axis::WtSp) || avg_corrected),
+            sigmasp: has_sigmasp && (uses(Axis::SigmaSp) || avg_raw),
             vis,
-            weight: uses(Axis::Wt) || uses(Axis::WtAmp) || (uses(Axis::WtSp) && !has_wtsp),
-            sigma: uses(Axis::Sigma) || (uses(Axis::SigmaSp) && !has_sigmasp),
-            wtsp: uses(Axis::WtSp) && has_wtsp,
-            sigmasp: uses(Axis::SigmaSp) && has_sigmasp,
             uvw: axes.iter().any(|&(a, _)| a.uses_uvw()) || sel.needs_uvw(),
         })
     }
 
-    fn read(&mut self, r: usize, row: &mut RowData) -> Result<()> {
+    pub(crate) fn read(&mut self, r: usize, row: &mut RowData) -> Result<()> {
         let t = &mut self.table;
         let r64 = r as u64;
         for &c in &self.vis {
@@ -568,7 +782,7 @@ mod tests {
         let mut xy: Vec<[f32; 2]> = points.iter().map(|&(x, y)| [(x - offset.0) as f32, (y - offset.1) as f32]).collect();
         xy.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
         Samples {
-            points: Points::Xy(xy),
+            panels: vec![Panel { key: 0, label: String::new(), points: Points::Xy(xy), xrange: (0.0, 0.0), yrange: (0.0, 0.0) }],
             offset: (offset.0, offset.1, 0.0),
             xrange: (0.0, 0.0),
             yrange: (0.0, 0.0),
@@ -579,6 +793,10 @@ mod tests {
             ylabel: String::new(),
             title: String::new(),
             warnings: Vec::new(),
+            iterating: false,
+            layout: Layout { rows: 1, cols: 1, xshared: false, yshared: false },
+            xselfscale: false,
+            yselfscale: false,
         }
     }
 
@@ -588,7 +806,7 @@ mod tests {
         let t0 = 5.27e9;
         let s = samples(&[(t0 + 0.5, 0.5), (t0 + 3.5, 1.5), (t0 + 3.5, 1.5), (t0 + 9.0, 0.5), (t0 - 1.0, 0.5)]);
         // 4 x 2 pixels over x in [t0, t0+4), y in [0, 2).
-        let g = s.bin((t0, t0 + 4.0), (0.0, 2.0), 4, 2);
+        let g = s.bin(0, (t0, t0 + 4.0), (0.0, 2.0), 4, 2);
         // Row 0 is the top (y in [1, 2)), row 1 the bottom (y in [0, 1)).
         assert_eq!(g.counts, vec![0, 0, 0, 2, 1, 0, 0, 0]);
     }
@@ -621,10 +839,10 @@ mod tests {
                 .collect();
             xyc.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
             let mut s = samples(&[(0.0, 0.0)]);
-            s.points = Points::Xyc(xyc);
+            s.panels[0].points = Points::Xyc(xyc);
             s.offset = offset;
             s.color = color.clone();
-            let mem = s.bin((0.0, 2.0), (0.0, 2.0), 2, 2);
+            let mem = s.bin(0, (0.0, 2.0), (0.0, 2.0), 2, 2);
             assert_eq!(mem.counts, stream.counts);
             assert_eq!(color.rgba(&mem), color.rgba(&stream));
         }

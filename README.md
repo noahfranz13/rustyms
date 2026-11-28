@@ -51,6 +51,45 @@ rustyms my.ms --xaxis time --yaxis phase --ydatacolumn corrected --coloraxis amp
 - A visibility color axis (`amp`, `phase`, …) uses `--ydatacolumn`.
 - Sparse pixels are drawn fainter, so the density stays visible.
 
+### Averaging
+
+```bash
+rustyms my.ms --xaxis uvdist --yaxis amp --ydatacolumn corrected --avgtime 60 --avgchannel 8
+```
+
+- `--avgtime <s>`: average this many seconds, within scans and fields unless
+  `--avgscan` / `--avgfield`.
+- `--avgchannel <n>`: average `n` channels into one; the chan axis becomes
+  "Average Channel" (0, 1, …). Leftover channels that don't fill a whole bin
+  are dropped.
+- `--avgspw`: average matching channel numbers across spectral windows.
+- `--scalar`: average amplitudes, phases, etc. instead of complex values.
+
+As in plotms and mstransform:
+- Each column is a weighted average: WEIGHT_SPECTRUM (or WEIGHT) for corrected
+  data, 1/SIGMA_SPECTRUM² (or 1/SIGMA²) for raw and model data.
+- If a bin has any unflagged data, only that is averaged.
+- Weight axes show the sum of the weights.
+- Scan, field, spw and row come from a bin's first row; time, UVW and
+  frequency are means.
+- Weight axes can't be plotted with `--avgspw` or `--scalar`.
+
+### Iteration
+
+```bash
+rustyms my.ms --xaxis time --yaxis amp --iteraxis antenna --gridrows 3 --gridcols 3 \
+    --xselfscale --yselfscale --xsharedaxis --ysharedaxis
+```
+
+`--iteraxis` (`scan`, `field`, `spw`, `baseline`, `antenna`, `time`, `corr`)
+makes one panel per value, laid out `--gridrows` x `--gridcols` per page. Each
+page is its own PNG (`plot_1.png`, `plot_2.png`, …, zero-padded past 9 pages), with panel titles like
+"Scan: 3".
+- Antenna iteration puts each baseline in both of its antennas' panels.
+- `--xselfscale` / `--yselfscale` give every panel the same range.
+- `--xsharedaxis` / `--ysharedaxis` then draw axes only on the bottom row and
+  left column.
+
 ### Interactive window
 
 ```bash
@@ -58,9 +97,11 @@ rustyms my.ms --gui --xaxis uvdist --yaxis amp
 ```
 
 `--gui` opens a window instead of writing a PNG, pre-filled from the other
-flags. The side panel has the axes, data columns, color axis and selection fields; press
-**Plot** (or Enter) to load. Controls: scroll to zoom, drag to pan,
-right-drag to box-zoom, double-click to reset.
+flags. The side panel has the axes, data columns, color axis, selection,
+averaging and iteration settings; press **Plot** (or Enter) to load. Controls:
+scroll to zoom, drag to pan, right-drag to box-zoom, double-click to reset.
+With iteration, the window shows a grid of panels with Prev/Next page buttons.
+With "same x/y range" the panels zoom together.
 
 The selected samples are loaded into memory once (8 bytes per sample, sorted
 by x). Each zoom or pan re-bins only the visible samples on all cores, in the
@@ -92,23 +133,37 @@ Flagged data is not plotted, unless an axis is `flag` or `flagrow`.
 - Axes that need coordinate conversions (`azimuth`, `elevation`, `hourang`,
   `parang`, `vel`, the `ant-*` axes), plus `antenna`, calibration-table axes
   and ephemeris axes
-- `float` data column (FLOAT_DATA), averaging, iteration, flagging, and
-  exporting from the GUI
+- `float` data column (FLOAT_DATA), baseline and antenna averaging
+  (`avgbaseline`, `avgantenna`), flagging, locate, and exporting from the GUI
 - Frequency-based spw selection and TaQL (`msselect`)
 - Calibration tables
 
 ## Testing
 
 ```bash
-cargo test
 python3 tests/make_test_ms.py /path/to/test.ms
+python3 tests/make_spw_ms.py /path/to/spw.ms
+RUSTYMS_TEST_MS=/path/to/test.ms cargo test --release
 python3 tests/verify.py target/release/rustyms /path/to/test.ms
+python3 tests/verify_avg.py target/release/rustyms /path/to/test.ms /path/to/scratch
+python3 tests/verify_avg_numpy.py target/release/rustyms /path/to/test.ms /path/to/spw.ms /path/to/scratch
 ```
 
-`make_test_ms.py` simulates a small, varied MS with casatools.
-`verify.py` checks 55 combinations of axes, data columns and selections
-against casatools. Row selection comes from casacore's own MSSelection; plotted sample
-counts must match exactly and data ranges to float32 precision.
+The two `make_*` scripts simulate small test MSs with casatools.
+`make_test_ms.py` makes a varied one. `make_spw_ms.py` makes one with two
+spws observed at the same time, for testing `--avgspw`.
+
+In every check below, plotted sample counts must match exactly and data
+ranges to float32 precision:
+- `verify.py` checks 55 combinations of axes, data columns and selections
+  against casatools, with row selection done by casacore's own MSSelection.
+- `verify_avg.py` checks 40 averaging cases against `mstransform`, by
+  comparing rustyms-averaged data with plain rustyms on mstransform's output.
+- `verify_avg_numpy.py` checks `--avgspw`, `--scalar`, and weight and flag
+  axes under averaging against direct numpy calculations.
+- The Rust test `tests/iteration.rs` checks that every iteration panel holds
+  exactly what the matching selection gives. It runs when `RUSTYMS_TEST_MS`
+  is set.
 
 `bench/` has the I/O and plotms timing scripts. `cargo run --release --bin
 bench_bin <ms>` times loading samples and re-binning them, as the GUI does.
