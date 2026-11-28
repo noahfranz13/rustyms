@@ -9,6 +9,10 @@ samples into the plot's pixel grid and colors each pixel by log(count). On a
 6.9 GB simulated VLA MS (259M samples), amplitude vs. uv distance takes about 7 s
 and 20 MB of memory, versus 72.5 s for the same plotms export.
 
+[!WARNING]
+1. This is a prototype! It may not behave identically to CASA's plotms.
+2. I have limited experience with `rust`. This is mostly vibe coded and I am learning by reading. 
+
 ## Build
 
 ```bash
