@@ -1,0 +1,10 @@
+[package]
+name = "rustyms"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+ndarray = "0.17.2"
+plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "ab_glyph", "colormaps", "full_palette"] }
+rubbl_casatables = "0.10.0"
