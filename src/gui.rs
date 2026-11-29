@@ -4,16 +4,21 @@
 //! re-bins them into the visible pixels on a background thread (in parallel),
 //! while the previous image is stretched to the new view so interaction never
 //! waits on the re-binning. With iteration, each page shows a grid of panels.
+//!
+//! When there are too many samples for memory, each panel keeps a fine grid
+//! of them instead. Views are resampled from that grid, and once a view is
+//! zoomed in beyond its resolution (and stays put for a moment), the data is
+//! re-read in the background to bin that view exactly.
 
 use crate::axis::{AXIS_NAMES, Axis};
 use crate::color::{ColorBy, viridis_lut};
 use crate::datacol::DATACOLUMN_NAMES;
 use crate::iter::ITERAXIS_NAMES;
-use crate::{PlotRequest, Progress, Samples, plot};
+use crate::{BinView, PlotRequest, Progress, Samples, plot};
 use eframe::egui::{self, Color32, ColorImage, Id, TextureHandle, TextureOptions, Vec2};
 use egui_plot::{CoordinatesFormatter, Corner, GridMark, Plot, PlotBounds, PlotImage, PlotPoint};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -60,31 +65,104 @@ struct Binned {
 struct Binner {
     tx: mpsc::Sender<(usize, View)>,
     out: Arc<Mutex<HashMap<usize, Binned>>>,
+    /// Views sent so far: a refine is cancelled when a new one arrives.
+    sent: Arc<AtomicUsize>,
+    /// Set while re-reading the data for zoomed-in views of binned panels.
+    refining: Arc<AtomicBool>,
+    refine_progress: Arc<Progress>,
+    closed: Arc<AtomicBool>,
 }
+
+/// How long views must stay unchanged before the data is re-read for them.
+const REFINE_DELAY: Duration = Duration::from_millis(400);
 
 impl Binner {
     fn new(samples: Arc<Samples>, ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel::<(usize, View)>();
-        let out = Arc::new(Mutex::new(HashMap::new()));
-        let result = out.clone();
+        let b = Binner {
+            tx,
+            out: Arc::new(Mutex::new(HashMap::new())),
+            sent: Arc::new(AtomicUsize::new(0)),
+            refining: Arc::new(AtomicBool::new(false)),
+            refine_progress: Arc::new(Progress::default()),
+            closed: Arc::new(AtomicBool::new(false)),
+        };
+        let (out, sent, refining, progress, closed) =
+            (b.out.clone(), b.sent.clone(), b.refining.clone(), b.refine_progress.clone(), b.closed.clone());
+        let shown = samples.clone();
+        let publish = move |slot: usize, v: View, grid, t0: Instant| {
+            let rgba = plot::colorize(grid, (shown.xaxis, v.x), (shown.yaxis, v.y), &shown.color);
+            let image = ColorImage::from_rgba_unmultiplied([v.w, v.h], rgba.as_flattened());
+            let millis = t0.elapsed().as_secs_f64() * 1e3;
+            out.lock().unwrap().insert(slot, Binned { view: v, image, millis });
+            ctx.request_repaint();
+        };
         thread::spawn(move || {
-            while let Ok((slot, v)) = rx.recv() {
-                let mut pending = HashMap::from([(slot, v)]);
-                while let Ok((slot, v)) = rx.try_recv() {
-                    pending.insert(slot, v);
-                }
-                for (slot, v) in pending {
-                    let t0 = Instant::now();
-                    let grid = samples.bin(v.panel, v.x, v.y, v.w, v.h);
-                    let rgba = plot::colorize(grid, (samples.xaxis, v.x), (samples.yaxis, v.y), &samples.color);
-                    let image = ColorImage::from_rgba_unmultiplied([v.w, v.h], rgba.as_flattened());
-                    let millis = t0.elapsed().as_secs_f64() * 1e3;
-                    result.lock().unwrap().insert(slot, Binned { view: v, image, millis });
-                    ctx.request_repaint();
+            // Views of binned panels that are zoomed in beyond their grids.
+            let mut to_refine: HashMap<usize, View> = HashMap::new();
+            loop {
+                let next = if to_refine.is_empty() {
+                    rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                } else {
+                    rx.recv_timeout(REFINE_DELAY)
+                };
+                match next {
+                    Ok((slot, v)) => {
+                        let mut pending = HashMap::from([(slot, v)]);
+                        while let Ok((slot, v)) = rx.try_recv() {
+                            pending.insert(slot, v);
+                        }
+                        for (slot, v) in pending {
+                            let t0 = Instant::now();
+                            publish(slot, v, samples.bin(v.panel, v.x, v.y, v.w, v.h), t0);
+                            if samples.needs_refine(v.panel, v.x, v.y, v.w, v.h) {
+                                to_refine.insert(slot, v);
+                            } else {
+                                to_refine.remove(&slot);
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        // The views have settled: re-read the data for them.
+                        let slots: Vec<(usize, View)> = to_refine.iter().map(|(&s, &v)| (s, v)).collect();
+                        let views: Vec<(usize, BinView)> =
+                            slots.iter().map(|(_, v)| (v.panel, BinView { x: v.x, y: v.y, w: v.w, h: v.h })).collect();
+                        let start = sent.load(Ordering::Relaxed);
+                        let stop = || sent.load(Ordering::Relaxed) != start || closed.load(Ordering::Relaxed);
+                        progress.done.store(0, Ordering::Relaxed);
+                        refining.store(true, Ordering::Relaxed);
+                        let t0 = Instant::now();
+                        match samples.refine(&views, Some(&progress), &stop) {
+                            Ok(grids) => {
+                                for ((slot, v), grid) in slots.into_iter().zip(grids) {
+                                    publish(slot, v, grid, t0);
+                                }
+                                to_refine.clear();
+                            }
+                            Err(e) if e.is::<crate::reader::Cancelled>() => {}
+                            Err(e) => {
+                                eprintln!("re-reading the data failed: {e:#}");
+                                to_refine.clear();
+                            }
+                        }
+                        refining.store(false, Ordering::Relaxed);
+                    }
                 }
             }
         });
-        Binner { tx, out }
+        b
+    }
+
+    fn request(&self, slot: usize, view: View) {
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send((slot, view));
+    }
+}
+
+impl Drop for Binner {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -189,12 +267,19 @@ impl App {
             }
             let panels = s.samples.panels().len();
             let panels = if panels > 1 { format!(" · {panels} panels") } else { String::new() };
+            let binned = if s.samples.binned() { " (binned: too many for memory)" } else { "" };
             self.status = format!(
-                "{} samples{panels} · loaded in {:.1} s · re-binned in {:.0} ms",
+                "{} samples{binned}{panels} · loaded in {:.1} s · re-binned in {:.0} ms",
                 group_digits(s.samples.len()),
                 s.load_secs,
                 s.bin_millis
             );
+            if s.binner.refining.load(Ordering::Relaxed) {
+                let p = &s.binner.refine_progress;
+                let (done, total) = (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed).max(1));
+                self.status += &format!(" · re-reading the data for this view… {:.0}%", 100.0 * done as f64 / total as f64);
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
         }
     }
 
@@ -393,7 +478,7 @@ impl App {
         }
         for (slot, view) in views {
             if view.w > 0 && view.h > 0 && view.x.1 > view.x.0 && view.y.1 > view.y.0 && s.requested.get(&slot) != Some(&view) {
-                let _ = s.binner.tx.send((slot, view));
+                s.binner.request(slot, view);
                 s.requested.insert(slot, view);
             }
         }

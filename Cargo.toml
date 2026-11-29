@@ -13,3 +13,8 @@ ndarray = "0.17.2"
 plotters = { version = "0.3.7", default-features = false, features = ["bitmap_backend", "bitmap_encoder", "ab_glyph", "colormaps", "full_palette"] }
 rayon = "1.12.0"
 rubbl_casatables = "0.10.0"
+# Only for its casacore headers (DEP_CASA_INCLUDE), used by build.rs.
+rubbl_casatables_impl = "0.4.35002"
+
+[build-dependencies]
+cc = "1"

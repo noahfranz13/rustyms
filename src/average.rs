@@ -25,7 +25,6 @@ use crate::{Progress, RowReader};
 use anyhow::{Context, Result, bail};
 use rubbl_casatables::Complex;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
 
 const C_M_PER_S: f64 = 299_792_458.0;
 
@@ -138,8 +137,6 @@ struct Meta {
     /// Per correlation slot: Σ WEIGHT and Σ 1/SIGMA² over rows.
     wt: Vec<f64>,
     isig2: Vec<f64>,
-    /// Time after which no more rows can join the bin.
-    end: f64,
 }
 
 struct Bin {
@@ -245,19 +242,29 @@ impl AvgPoint<'_> {
     }
 }
 
-/// Average the selected samples and call `emit` for each averaged sample.
-/// `axes` are the plot axes (x, y and optionally color) with their data columns.
+/// Average the selected samples, in parallel, calling `emit(state,
+/// point)` for each averaged sample with the calling thread's state from
+/// `init`, and return the states. `axes` are the plot axes (x, y and
+/// optionally color) with their data columns.
+///
+/// Rows are read in storage order, which needn't be time order (often it's
+/// scan, spw, time), and shared out between threads by baseline, since bins
+/// never span baselines. A bin is emitted as soon as all its rows (counted
+/// from the metadata beforehand) are in, so only bins with rows still to
+/// come are held in memory.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn for_each_averaged(
+pub(crate) fn fold_averaged<A: Send>(
     reader: &mut RowReader,
     ms: &MsMeta,
     sel: &Selection,
     include_flagged: bool,
     progress: Option<&Progress>,
+    stop: Option<&(dyn Fn() -> bool + Sync)>,
     avg: &Averaging,
     axes: &[(Axis, DataColumn)],
-    mut emit: impl FnMut(&AvgPoint),
-) -> Result<()> {
+    init: impl Fn() -> A + Sync,
+    emit: impl Fn(&mut A, &AvgPoint) + Sync,
+) -> Result<Vec<A>> {
     // One slot per correlation type in the selection, so spws with different
     // polarization setups line up by type (RR with RR) under avgspw.
     let mut slot_of = [usize::MAX; 32];
@@ -292,33 +299,46 @@ pub(crate) fn for_each_averaged(
     let need_wtsp = axes.iter().any(|(a, _)| *a == Axis::WtSp);
     let need_sigmasp = axes.iter().any(|(a, _)| *a == Axis::SigmaSp);
 
-    // Rows in time order, so bins can be emitted once time passes their end.
-    let mut rows: Vec<usize> =
-        (0..ms.nrow).filter(|&r| sel.row_selected(ms, r) && (include_flagged || !ms.flag_row[r])).collect();
-    rows.sort_by(|&a, &b| ms.time[a].total_cmp(&ms.time[b]));
+    // The rows to average: like mstransform, the whole selection (uvrange
+    // too) applies before binning.
+    let uvw = if sel.needs_uvw() { Some(reader.uvw_column(ms)?) } else { None };
+    let want = |r: usize| {
+        sel.row_selected(ms, r)
+            && (include_flagged || !ms.flag_row[r])
+            && uvw.as_ref().is_none_or(|u| sel.uv_selected(ms, r, &u[r]))
+    };
+    let tbins = if avg.time > 0.0 { time_bins(ms, avg, &want) } else { Vec::new() };
+    let key_of = |r: usize| Key {
+        a1: ms.ant1[r],
+        a2: ms.ant2[r],
+        f1: ms.feed1[r],
+        f2: ms.feed2[r],
+        spw: if avg.spw { -1 } else { ms.spw_of_row(r) as i32 },
+        scan: if avg.scan { -1 } else { ms.scan[r] },
+        field: if avg.field { -1 } else { ms.field[r] },
+        array: ms.array[r],
+        tbin: if avg.time > 0.0 { tbins[r] as i64 } else { ms.time[r].to_bits() as i64 },
+    };
+    // Rows per bin. Without time or spw averaging, each bin is one row.
+    let one_row = avg.time == 0.0 && !avg.spw;
+    let mut expected: HashMap<Key, u32> = HashMap::new();
+    if !one_row {
+        for r in (0..ms.nrow).filter(|&r| want(r)) {
+            *expected.entry(key_of(r)).or_insert(0) += 1;
+        }
+    }
 
-    // Time bins, per scan/field chunk: like mstransform, a bin starts at the
-    // first time not in the previous bin and takes times less than avgtime
-    // after its start. (bin start, bin number) per chunk:
-    let chunk = |r: usize| (if avg.scan { -1 } else { ms.scan[r] }, if avg.field { -1 } else { ms.field[r] });
-    let mut chunk_bin: HashMap<(i32, i32), (f64, i64)> = HashMap::new();
-
-    let mut bins: HashMap<Key, Bin> = HashMap::new();
-    let mut row = RowData::default();
-    let mut last_time = f64::NEG_INFINITY;
-    let flush = |bins: &mut HashMap<Key, Bin>, upto: f64, emit: &mut dyn FnMut(&AvgPoint)| {
-        bins.retain(|_, bin| {
-            if bin.meta.end > upto {
-                return true;
-            }
-            for j in 0..bin.unflagged.len() {
-                let (acc, flagged) = match (&bin.unflagged[j], bin.flagged.get(j)) {
-                    (u, _) if u.n > 0 => (u, false),
-                    (_, Some(f)) if f.n > 0 => (f, true),
-                    _ => continue,
-                };
-                let slot = j % nslots;
-                emit(&AvgPoint {
+    let emit_bin = |a: &mut A, bin: &Bin| {
+        for j in 0..bin.unflagged.len() {
+            let (acc, flagged) = match (&bin.unflagged[j], bin.flagged.get(j)) {
+                (u, _) if u.n > 0 => (u, false),
+                (_, Some(f)) if f.n > 0 => (f, true),
+                _ => continue,
+            };
+            let slot = j % nslots;
+            emit(
+                a,
+                &AvgPoint {
                     ms,
                     meta: &bin.meta,
                     acc,
@@ -327,139 +347,154 @@ pub(crate) fn for_each_averaged(
                     flagged,
                     scalar: avg.scalar,
                     corr_slot: slot,
-                });
-            }
-            false
-        });
+                },
+            );
+        }
     };
 
-    for (n, &r) in rows.iter().enumerate() {
-        if let Some(p) = progress
-            && n.is_multiple_of(1024)
-        {
-            p.done.store(n * ms.nrow / rows.len(), Ordering::Relaxed);
-        }
-        let t = ms.time[r];
-        if t > last_time {
-            flush(&mut bins, t, &mut emit);
-            last_time = t;
-        }
-        reader.read(r, &mut row)?;
-        if !sel.uv_selected(ms, r, &row.uvw) {
-            continue;
-        }
-        let dd = ms.ddid[r] as usize;
-        let spw = ms.spw_of_row(r);
-        let types = &ms.pol_corr_types[ms.pol_of_row(r)];
-        row.r = r;
-        row.spw = spw;
-        row.ncorr = types.len();
-
-        let (tbin, end) = if avg.time > 0.0 {
-            let (start, k) = chunk_bin.entry(chunk(r)).or_insert((t, 0));
-            if t - *start >= avg.time {
-                (*start, *k) = (t, *k + 1);
-            }
-            (*k, *start + avg.time)
-        } else {
-            (t.to_bits() as i64, t)
-        };
-        let key = Key {
-            a1: ms.ant1[r],
-            a2: ms.ant2[r],
-            f1: ms.feed1[r],
-            f2: ms.feed2[r],
-            spw: if avg.spw { -1 } else { spw as i32 },
-            scan: if avg.scan { -1 } else { ms.scan[r] },
-            field: if avg.field { -1 } else { ms.field[r] },
-            array: ms.array[r],
-            tbin,
-        };
-        let bin = bins.entry(key).or_insert_with(|| Bin {
-            meta: Meta {
-                row: r,
-                spw,
-                nrows: 0,
-                time_sum: 0.0,
-                tmin: t,
-                tmax: t,
-                interval_sum: 0.0,
-                uvw: [0.0; 3],
-                all_flag_row: true,
-                wt: vec![0.0; nslots],
-                isig2: vec![0.0; nslots],
-                end,
-            },
-            unflagged: vec![Acc::default(); nout * nslots],
-            flagged: if include_flagged { vec![Acc::default(); nout * nslots] } else { Vec::new() },
-        });
-
-        let m = &mut bin.meta;
-        m.spw = m.spw.min(spw);
-        m.nrows += 1;
-        m.time_sum += t;
-        m.tmin = m.tmin.min(t);
-        m.tmax = m.tmax.max(t);
-        m.interval_sum += ms.interval[r];
-        (0..3).for_each(|i| m.uvw[i] += row.uvw[i]);
-        m.all_flag_row &= ms.flag_row[r];
-        for &p in &sel.corrs[dd] {
-            let slot = slot_of[types[p] as usize];
-            if !row.weight.is_empty() {
-                m.wt[slot] += row.weight[p] as f64;
-            }
-            if !row.sigma.is_empty() {
-                m.isig2[slot] += 1.0 / (row.sigma[p] as f64).powi(2);
-            }
-        }
-
-        let nchan = ms.spw_freqs[spw].len();
-        for &c in &sel.chans[dd] {
-            let out_chan = if nchan >= avg.chan { c / avg.chan } else { 0 };
-            if out_chan >= nout_of(nchan) {
-                continue; // leftover channels past the last whole bin
-            }
-            let freq = ms.spw_freqs[spw][c];
-            for &p in &sel.corrs[dd] {
-                let i = c * row.ncorr + p;
-                let is_flagged = row.flag[i] || ms.flag_row[r];
-                if is_flagged && !include_flagged {
+    let nant = ms.nant().max(1);
+    let thread_of = |r: usize, n: usize| (ms.ant1[r].max(0) as usize * nant + ms.ant2[r].max(0) as usize) % n;
+    let states = crate::reader::par_blocks(
+        reader,
+        ms,
+        &want,
+        progress,
+        stop,
+        true,
+        || (init(), RowData::default(), HashMap::<Key, Bin>::new()),
+        |(a, row, bins), thread, nthreads, block| {
+            for r in block.rows() {
+                if thread_of(r, nthreads) != thread {
                     continue;
                 }
-                let j = out_chan * nslots + slot_of[types[p] as usize];
-                let acc = if is_flagged { &mut bin.flagged[j] } else { &mut bin.unflagged[j] };
-                acc.n += 1;
-                acc.freq += freq;
-                for &col in &vis_cols {
-                    let w = weight(col, &row, i, p);
-                    let v = row.vis[col as usize][i];
-                    acc.vis[col as usize] += Complex::new(v.re as f64 * w, v.im as f64 * w);
-                    acc.vw[col as usize] += w;
+                block.copy_row(r, row);
+                let t = ms.time[r];
+                let dd = ms.ddid[r] as usize;
+                let spw = ms.spw_of_row(r);
+                let types = &ms.pol_corr_types[ms.pol_of_row(r)];
+                row.spw = spw;
+                row.ncorr = types.len();
+
+                let key = key_of(r);
+                let need = if one_row { 1 } else { expected[&key] };
+                let bin = bins.entry(key_of(r)).or_insert_with(|| Bin {
+                    meta: Meta {
+                        row: r,
+                        spw,
+                        nrows: 0,
+                        time_sum: 0.0,
+                        tmin: t,
+                        tmax: t,
+                        interval_sum: 0.0,
+                        uvw: [0.0; 3],
+                        all_flag_row: true,
+                        wt: vec![0.0; nslots],
+                        isig2: vec![0.0; nslots],
+                    },
+                    unflagged: vec![Acc::default(); nout * nslots],
+                    flagged: if include_flagged { vec![Acc::default(); nout * nslots] } else { Vec::new() },
+                });
+
+                let m = &mut bin.meta;
+                // Metadata comes from the earliest row (the first in storage order among equal times).
+                if t < m.tmin || (t == m.tmin && r < m.row) {
+                    m.row = r;
                 }
-                if avg.scalar {
-                    for (k, &(axis, dc)) in axes.iter().enumerate() {
-                        if axis.uses_vis() {
-                            let w = weight(dc.columns()[0], &row, i, p);
-                            acc.val[k] += w * value(axis, dc, ms, &row, c, p);
-                            acc.valw[k] += w;
+                m.spw = m.spw.min(spw);
+                m.nrows += 1;
+                m.time_sum += t;
+                m.tmin = m.tmin.min(t);
+                m.tmax = m.tmax.max(t);
+                m.interval_sum += ms.interval[r];
+                (0..3).for_each(|i| m.uvw[i] += row.uvw[i]);
+                m.all_flag_row &= ms.flag_row[r];
+                for &p in &sel.corrs[dd] {
+                    let slot = slot_of[types[p] as usize];
+                    if !row.weight.is_empty() {
+                        m.wt[slot] += row.weight[p] as f64;
+                    }
+                    if !row.sigma.is_empty() {
+                        m.isig2[slot] += 1.0 / (row.sigma[p] as f64).powi(2);
+                    }
+                }
+                let complete = m.nrows == need;
+
+                let nchan = ms.spw_freqs[spw].len();
+                for &c in &sel.chans[dd] {
+                    let out_chan = if nchan >= avg.chan { c / avg.chan } else { 0 };
+                    if out_chan >= nout_of(nchan) {
+                        continue; // leftover channels past the last whole bin
+                    }
+                    let freq = ms.spw_freqs[spw][c];
+                    for &p in &sel.corrs[dd] {
+                        let i = c * row.ncorr + p;
+                        let is_flagged = row.flag[i] || ms.flag_row[r];
+                        if is_flagged && !include_flagged {
+                            continue;
+                        }
+                        let j = out_chan * nslots + slot_of[types[p] as usize];
+                        let acc = if is_flagged { &mut bin.flagged[j] } else { &mut bin.unflagged[j] };
+                        acc.n += 1;
+                        acc.freq += freq;
+                        for &col in &vis_cols {
+                            let w = weight(col, row, i, p);
+                            let v = row.vis[col as usize][i];
+                            acc.vis[col as usize] += Complex::new(v.re as f64 * w, v.im as f64 * w);
+                            acc.vw[col as usize] += w;
+                        }
+                        if avg.scalar {
+                            for (k, &(axis, dc)) in axes.iter().enumerate() {
+                                if axis.uses_vis() {
+                                    let w = weight(dc.columns()[0], row, i, p);
+                                    acc.val[k] += w * value(axis, dc, ms, row, c, p);
+                                    acc.valw[k] += w;
+                                }
+                            }
+                        }
+                        if need_wtsp {
+                            acc.wtsp += if row.wtsp.is_empty() { row.weight[p] } else { row.wtsp[i] } as f64;
+                        }
+                        if need_sigmasp {
+                            let s = if row.sigmasp.is_empty() { row.sigma[p] } else { row.sigmasp[i] } as f64;
+                            acc.isigsp2 += 1.0 / (s * s);
                         }
                     }
                 }
-                if need_wtsp {
-                    acc.wtsp += if row.wtsp.is_empty() { row.weight[p] } else { row.wtsp[i] } as f64;
-                }
-                if need_sigmasp {
-                    let s = if row.sigmasp.is_empty() { row.sigma[p] } else { row.sigmasp[i] } as f64;
-                    acc.isigsp2 += 1.0 / (s * s);
+                if complete {
+                    let bin = bins.remove(&key).expect("just added");
+                    emit_bin(a, &bin);
                 }
             }
+        },
+    )?;
+    // Bins left open (only if rows repeat a key that should be unique): emit them too.
+    Ok(states
+        .into_iter()
+        .map(|(mut a, _, bins)| {
+            bins.values().for_each(|bin| emit_bin(&mut a, bin));
+            a
+        })
+        .collect())
+}
+
+/// Each wanted row's time bin, per scan/field chunk (unless averaging
+/// across them): like mstransform, a bin starts at the first time not in the
+/// previous bin and takes times less than avgtime after its start.
+fn time_bins(ms: &MsMeta, avg: &Averaging, want: &dyn Fn(usize) -> bool) -> Vec<u32> {
+    let mut rows: Vec<usize> = (0..ms.nrow).filter(|&r| want(r)).collect();
+    rows.sort_by(|&a, &b| ms.time[a].total_cmp(&ms.time[b]));
+    let chunk = |r: usize| (if avg.scan { -1 } else { ms.scan[r] }, if avg.field { -1 } else { ms.field[r] });
+    let mut chunk_bin: HashMap<(i32, i32), (f64, u32)> = HashMap::new();
+    let mut bins = vec![u32::MAX; ms.nrow];
+    for r in rows {
+        let t = ms.time[r];
+        let (start, k) = chunk_bin.entry(chunk(r)).or_insert((t, 0));
+        if t - *start >= avg.time {
+            (*start, *k) = (t, *k + 1);
         }
+        bins[r] = *k;
     }
-    flush(&mut bins, f64::INFINITY, &mut emit);
-    if let Some(p) = progress {
-        p.done.store(ms.nrow, Ordering::Relaxed);
-    }
-    Ok(())
+    bins
 }
 
 #[cfg(test)]

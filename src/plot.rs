@@ -33,37 +33,41 @@ pub struct PanelSpec {
 type Area<'a> = DrawingArea<BitMapBackend<'a>, Shift>;
 type Chart<'a, 'b> = ChartContext<'a, BitMapBackend<'b>, Cartesian2d<RangedCoordf64, RangedCoordf64>>;
 
-/// Draw `panels` laid out `layout.rows` x `layout.cols` per page, one PNG per
-/// page (`plotfile`, or `<stem>_<n>.<ext>` when there are several pages).
-/// `fill` gets each panel's plotting-area size and returns its binned grid
-/// (row 0 at the top), which is drawn colored by `color`.
-pub fn render_pages(
-    plotfile: &Path,
-    size: (u32, u32),
-    page_title: Option<&str>,
-    layout: &Layout,
-    panels: &[PanelSpec],
-    color: &ColorBy,
-    fill: impl FnOnce(&[(u32, u32)]) -> Result<Vec<Grid>>,
-) -> Result<Vec<PathBuf>> {
+/// The plotting-area size of each of `panels` when laid out `layout.rows` x
+/// `layout.cols` per page (the size to bin each panel into). Only the kind
+/// of `color` matters here (whether there's a legend).
+pub fn panel_dims(size: (u32, u32), page_title: Option<&str>, layout: &Layout, panels: &[PanelSpec], color: &ColorBy) -> Result<Vec<(u32, u32)>> {
     register_font()?;
-    let per_page = layout.per_page();
-    let pages: Vec<&[PanelSpec]> = panels.chunks(per_page).collect();
-    let paths = page_paths(plotfile, pages.len());
-
-    // Lay each page out once on a scratch buffer to learn the plotting-area
-    // sizes the binning needs; drawing for real repeats the same layout.
     let mut scratch = vec![0u8; size.0 as usize * size.1 as usize * 3];
     let mut dims = Vec::with_capacity(panels.len());
-    for page in &pages {
+    for page in panels.chunks(layout.per_page()) {
         let root = BitMapBackend::with_buffer(&mut scratch, size).into_drawing_area();
         let (cells, _) = split_page(&root, size, page_title, layout, color)?;
         for (slot, p) in page.iter().enumerate() {
             dims.push(build_chart(&cells[slot], p, layout, slot, page.len())?.plotting_area().dim_in_pixel());
         }
     }
+    Ok(dims)
+}
 
-    let mut grids = fill(&dims)?.into_iter();
+/// Draw `panels` laid out `layout.rows` x `layout.cols` per page, one PNG per
+/// page (`plotfile`, or `<stem>_<n>.<ext>` when there are several pages),
+/// with each panel's binned grid (of its `panel_dims` size, row 0 at the
+/// top) colored by `color`.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pages(
+    plotfile: &Path,
+    size: (u32, u32),
+    page_title: Option<&str>,
+    layout: &Layout,
+    panels: &[PanelSpec],
+    color: &ColorBy,
+    grids: Vec<Grid>,
+) -> Result<Vec<PathBuf>> {
+    register_font()?;
+    let pages: Vec<&[PanelSpec]> = panels.chunks(layout.per_page()).collect();
+    let paths = page_paths(plotfile, pages.len());
+    let mut grids = grids.into_iter();
     for (page, path) in pages.iter().zip(&paths) {
         let root = BitMapBackend::new(path, size).into_drawing_area();
         root.fill(&WHITE)?;

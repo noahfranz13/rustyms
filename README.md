@@ -20,7 +20,9 @@ cargo build --release
 ```
 
 The first build compiles casacore through rubbl, which takes a couple of
-minutes. Plots use the DejaVu Sans font from `/usr/share/fonts`.
+minutes. Like rubbl, it needs a C++ compiler: a small C++ file
+([src/blockread.cc](src/blockread.cc)) reads blocks of rows in one casacore
+call, which is much faster than rubbl's one-cell-at-a-time reads. Plots use the DejaVu Sans font from `/usr/share/fonts`.
 
 ## Usage
 
@@ -109,6 +111,58 @@ background, while the previous image stretches to the new view. On the 259M-samp
 benchmark MS, the first plot appears after about 6 s (plotms: 72.5 s), and
 each zoom step re-draws in about 80–140 ms on a 12-core laptop CPU.
 
+#### Data too big for memory
+
+By default the samples may use up to 40% of the available memory. To allow
+more (or less), set `RUSTYMS_MAX_MEMORY` to a number of GB, for example:
+
+```bash
+RUSTYMS_MAX_MEMORY=12 rustyms my.ms --gui
+```
+
+When the selection could need more than that, each panel instead keeps the
+samples binned on a fine grid (up to 8192 x 8192), filled in one pass over
+the data (see "How plots are binned" below). Zooming and panning resample
+that grid, which is instant. Once a view is zoomed in beyond the grid's
+resolution and stays put for a moment, rustyms re-reads the data in the
+background and replaces the blocky image with an exact one. With a row-based
+x or y axis such as `time`, `scan` or `baseline`, it only reads the rows
+inside the view, so zoomed-in time ranges come back quickly. The status line
+says when the panels are binned and shows the re-reading progress. With
+averaging, rustyms first tries to keep the averaged samples, and switches to
+the grid if they turn out not to fit.
+
+On a 141 GB VLA MS (24M rows, 3.6 billion unflagged samples) on the same
+laptop, the window opens its binned plot after about 40 s, using under 5 GB
+of memory. Zooming re-draws in 10–20 ms, and re-reading a zoomed-in time
+range takes about a second. A PNG of the whole MS takes 35–40 s, with or
+without averaging, and a single spw takes a few seconds.
+
+### How plots are binned
+
+rustyms reads the data once per plot. A pixel grid needs fixed axis limits
+before samples can be binned into it, so how it does that depends on what
+is known up front:
+
+- **Both axis ranges known from the metadata, no iteration:** samples go
+  straight into the PNG's pixels. Ranges are known for row-level axes
+  (`time`, `scan`, `field`, `spw`, `baseline`, `antenna`, `row`, ...), `chan`,
+  `freq`, `corr`, `phase` (always ±180°) and the flag axes. The frame then
+  covers the whole selection, including rows or channels that turn out to be
+  entirely flagged.
+- **Otherwise** (for example `amp`, `uvdist` or weights, or with iteration):
+  each reading thread bins into a fine grid that grows to fit the data. The
+  first few thousand samples of each panel are kept exactly and set the
+  starting range. When a sample falls outside the grid, the grid doubles its
+  range on that side. Known axes stay fixed. Once all the data is read, the
+  grids are merged into the plot's pixels. Each sample can be off by a small
+  fraction of a pixel.
+- **PNGs with many iteration panels**, where a fine grid per panel per
+  thread would need more than 2 GB, fall back to two exact passes: one for
+  the data ranges, then one into the pixels.
+
+The sample counts and data ranges printed after a plot are always exact.
+
 **Axes:** `scan`, `field`, `time`, `interval`, `spw`, `chan`, `freq`, `corr`,
 `ant1`, `ant2`, `baseline`, `row`, `observation`, `intent`, `feed1`, `feed2`,
 `amp`, `phase`, `real`, `imag`, `wt`, `wtamp`, `wtsp`, `sigma`, `sigmasp`,
@@ -164,6 +218,11 @@ ranges to float32 precision:
 - The Rust test `tests/iteration.rs` checks that every iteration panel holds
   exactly what the matching selection gives. It runs when `RUSTYMS_TEST_MS`
   is set.
+- The Rust test `tests/binned.rs` loads plots both ways: every sample in
+  memory, and binned on a growing grid (forced with a tiny
+  `RUSTYMS_MAX_MEMORY`). Their panels, counts and ranges must match, no
+  sample may land more than a pixel from where exact binning puts it, and a
+  zoomed-in view re-read from the MS must bin like the in-memory samples.
 
 `bench/` has the I/O and plotms timing scripts. `cargo run --release --bin
 bench_bin <ms>` times loading samples and re-binning them, as the GUI does.

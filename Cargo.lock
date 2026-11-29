@@ -3086,6 +3086,7 @@ name = "rustyms"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "eframe",
  "egui_plot",
@@ -3093,6 +3094,7 @@ dependencies = [
  "plotters",
  "rayon",
  "rubbl_casatables",
+ "rubbl_casatables_impl",
 ]
 
 [[package]]

@@ -145,6 +145,30 @@ impl Grid {
         }
     }
 
+    /// Like `add`, for passes that bin before the color-axis range is known:
+    /// a continuous color value is summed as `c - c0`, and `normalize` turns
+    /// the sums into colormap positions once the range is known.
+    #[inline]
+    pub fn add_raw(&mut self, i: usize, c: f64, color: &ColorBy, c0: f64) {
+        self.counts[i] += 1;
+        match color {
+            ColorBy::Density => {}
+            ColorBy::Continuous { .. } => self.sums[i] += (c - c0) as f32,
+            ColorBy::Categorical { .. } => color.add(c, &mut self.sums[i * 3..i * 3 + 3]),
+        }
+    }
+
+    /// Turn continuous sums from `add_raw` into the sums `add` would have made.
+    pub fn normalize(&mut self, color: &ColorBy, c0: f64) {
+        if let ColorBy::Continuous { range, .. } = color {
+            let span = range.1 - range.0;
+            self.sums.par_iter_mut().zip(&self.counts).for_each(|(s, &n)| {
+                let n = n as f64;
+                *s = if span > 0.0 { ((*s as f64 - n * (range.0 - c0)) / span).clamp(0.0, n) as f32 } else { (0.5 * n) as f32 };
+            });
+        }
+    }
+
     /// Sum several grids of the same shape, in parallel over pixel blocks.
     pub fn sum(grids: &[Grid], w: usize, h: usize, k: usize) -> Grid {
         const BLOCK: usize = 1 << 14;

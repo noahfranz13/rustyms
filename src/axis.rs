@@ -211,6 +211,22 @@ pub struct RowData {
     pub uvw: [f64; 3],
 }
 
+impl Axis {
+    /// The value of an axis that depends only on the row (the same for all
+    /// its samples), from the metadata; None for other axes.
+    pub fn row_value(self, ms: &MsMeta, r: usize) -> Option<f64> {
+        use Axis::*;
+        match self {
+            Scan | Field | Time | Interval | Spw | Ant1 | Ant2 | Baseline | Row | Observation | Intent | Feed1 | Feed2
+            | FlagRow => {
+                let row = RowData { r, spw: ms.spw_of_row(r), ..Default::default() };
+                Some(value(self, DataColumn::Single(crate::datacol::Column::Data), ms, &row, 0, 0))
+            }
+            _ => None,
+        }
+    }
+}
+
 #[inline]
 fn amp(c: Complex<f32>) -> f64 {
     ((c.re * c.re + c.im * c.im) as f64).sqrt()
