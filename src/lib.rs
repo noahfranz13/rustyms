@@ -18,7 +18,7 @@ mod plot;
 mod reader;
 pub mod select;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use average::{AvgArgs, Averaging};
 use axis::{Axis, RowData, value};
 use reader::RowReader;
@@ -1103,6 +1103,36 @@ impl Samples {
         let mut grids = grids?.0;
         grids.iter_mut().for_each(|g| g.normalize(&self.color, c0));
         Ok(grids)
+    }
+
+    /// Write panels as one PNG page of `size` pixels, laid out like the
+    /// window's pages: each `(panel index, x range, y range)` shows that
+    /// panel over that view. Binned panels zoomed in beyond their grid are
+    /// re-read from the MS, so the image is exact.
+    pub fn save_png(&self, path: &std::path::Path, size: (u32, u32), views: &[(usize, Range, Range)]) -> Result<()> {
+        let specs: Vec<plot::PanelSpec> = views
+            .iter()
+            .map(|&(i, x, y)| plot::PanelSpec {
+                title: if self.iterating { self.panels[i].label.clone() } else { self.title.clone() },
+                x: plot::AxisFrame { axis: self.xaxis, label: self.xlabel.clone(), range: x },
+                y: plot::AxisFrame { axis: self.yaxis, label: self.ylabel.clone(), range: y },
+            })
+            .collect();
+        let page_title = self.iterating.then_some(self.title.as_str());
+        let dims = plot::panel_dims(size, page_title, &self.layout, &specs, &self.color)?;
+        let bins: Vec<(usize, BinView)> =
+            views.iter().zip(&dims).map(|(&(i, x, y), &(w, h))| (i, BinView { x, y, w: w as usize, h: h as usize })).collect();
+        let coarse: Vec<(usize, BinView)> = bins.iter().copied().filter(|&(i, v)| self.needs_refine(i, v.x, v.y, v.w, v.h)).collect();
+        let mut refined = if coarse.is_empty() { Vec::new() } else { self.refine(&coarse, None, &|| false)? }.into_iter();
+        let grids = bins
+            .iter()
+            .map(|&(i, v)| match self.needs_refine(i, v.x, v.y, v.w, v.h) {
+                true => refined.next().context("missing re-read view"),
+                false => Ok(self.bin(i, v.x, v.y, v.w, v.h)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        plot::draw_pages(path, size, page_title, &self.layout, &specs, &self.color, grids)?;
+        Ok(())
     }
 
     fn bin_chunks<const N: usize>(&self, chunks: &[Chunk], v: BinView) -> Grid

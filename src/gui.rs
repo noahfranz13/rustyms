@@ -18,6 +18,7 @@ use crate::{BinView, PlotRequest, Progress, Samples, plot};
 use eframe::egui::{self, Color32, ColorImage, Id, TextureHandle, TextureOptions, Vec2};
 use egui_plot::{CoordinatesFormatter, Corner, GridMark, Plot, PlotBounds, PlotImage, PlotPoint};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -36,7 +37,9 @@ pub fn run(req: PlotRequest) -> anyhow::Result<()> {
             // Light, like the PNGs: the low end of the colormap is dark and
             // vanishes on a dark background.
             cc.egui_ctx.set_theme(egui::Theme::Light);
-            let mut app = App { form: req, loading: None, shown: None, status: String::new(), error: None };
+            let png_path = req.plotfile.to_string_lossy().into_owned();
+            let mut app =
+                App { form: req, loading: None, shown: None, status: String::new(), error: None, png_path, saving: None, saved: None };
             app.start_load(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
@@ -72,6 +75,9 @@ struct Binner {
     refine_progress: Arc<Progress>,
     closed: Arc<AtomicBool>,
 }
+
+/// The "Save PNG" file name field.
+const PNG_PATH_ID: &str = "rustyms-png-path";
 
 /// How long views must stay unchanged before the data is re-read for them.
 const REFINE_DELAY: Duration = Duration::from_millis(400);
@@ -204,6 +210,10 @@ struct App {
     shown: Option<Shown>,
     status: String,
     error: Option<String>,
+    /// Where "Save PNG" writes, and the result of a save in progress.
+    png_path: String,
+    saving: Option<mpsc::Receiver<anyhow::Result<PathBuf>>>,
+    saved: Option<Result<String, String>>,
 }
 
 impl App {
@@ -220,8 +230,48 @@ impl App {
         self.error = None;
     }
 
+    /// Save the current page's panels, as they're zoomed now, on a background
+    /// thread (it may re-read the data for zoomed-in binned panels).
+    fn start_save(&mut self, ctx: &egui::Context) {
+        let Some(s) = &self.shown else { return };
+        let first = s.page * s.samples.layout.per_page();
+        let count = s.samples.layout.per_page().min(s.samples.panels().len().saturating_sub(first));
+        let views: Vec<_> = (0..count)
+            .map(|slot| match s.requested.get(&slot) {
+                Some(v) => (first + slot, v.x, v.y),
+                None => {
+                    let (x, y) = s.samples.panel_ranges(first + slot);
+                    (first + slot, x, y)
+                }
+            })
+            .collect();
+        let path = PathBuf::from(self.png_path.trim());
+        let size = match (self.form.width, self.form.height) {
+            (0, _) | (_, 0) => (1200, 800),
+            wh => wh,
+        };
+        let (tx, rx) = mpsc::channel();
+        let (samples, ctx) = (s.samples.clone(), ctx.clone());
+        thread::spawn(move || {
+            let _ = tx.send(samples.save_png(&path, size, &views).map(|_| path));
+            ctx.request_repaint();
+        });
+        self.saving = Some(rx);
+        self.saved = None;
+    }
+
     /// Pick up finished loads and re-binned images.
     fn poll(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.saving {
+            match rx.try_recv() {
+                Ok(r) => {
+                    self.saved = Some(r.map(|p| format!("Saved {}", p.display())).map_err(|e| format!("Saving the PNG failed: {e:#}")));
+                    self.saving = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(100)),
+                Err(mpsc::TryRecvError::Disconnected) => self.saving = None,
+            }
+        }
         if let Some(l) = &self.loading {
             match l.rx.try_recv() {
                 Ok(Ok(samples)) => {
@@ -385,7 +435,9 @@ impl App {
         ui.separator();
         ui.horizontal(|ui| {
             let plot_clicked = ui.add_enabled(self.loading.is_none(), egui::Button::new("Plot")).clicked();
-            if plot_clicked || (self.loading.is_none() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+            // Enter plots, unless it's confirming the PNG file name.
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.memory(|m| m.has_focus(Id::unique(PNG_PATH_ID)));
+            if plot_clicked || (self.loading.is_none() && enter) {
                 self.start_load(ui.ctx());
             }
             if ui.add_enabled(self.shown.is_some(), egui::Button::new("Reset zoom")).clicked()
@@ -394,6 +446,30 @@ impl App {
                 s.reset_view = true;
             }
         });
+        ui.horizontal(|ui| {
+            let can_save = self.shown.is_some() && self.saving.is_none();
+            let clicked = ui.add_enabled(can_save, egui::Button::new("Save PNG")).on_hover_text("Save the current page's view as a PNG").clicked();
+            let path = ui.add(egui::TextEdit::singleline(&mut self.png_path).id(Id::unique(PNG_PATH_ID)).desired_width(f32::INFINITY));
+            let entered = path.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if can_save && (clicked || entered) {
+                self.start_save(ui.ctx());
+            }
+        });
+        match (&self.saving, &self.saved) {
+            (Some(_), _) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Saving PNG…");
+                });
+            }
+            (None, Some(Ok(msg))) => {
+                ui.label(msg);
+            }
+            (None, Some(Err(e))) => {
+                ui.colored_label(Color32::from_rgb(220, 60, 60), e);
+            }
+            (None, None) => {}
+        }
 
         if let Some(l) = &self.loading {
             let (done, total) = (l.progress.done.load(Ordering::Relaxed), l.progress.total.load(Ordering::Relaxed));

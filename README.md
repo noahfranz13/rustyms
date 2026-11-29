@@ -105,6 +105,13 @@ scroll to zoom, drag to pan, right-drag to box-zoom, double-click to reset.
 With iteration, the window shows a grid of panels with Prev/Next page buttons.
 With "same x/y range" the panels zoom together.
 
+**Save PNG** writes the current page as you see it, zoomed and panned, to the
+file named beside the button (pre-filled from `--plotfile`; press Enter in
+the field to save too). The image is `--width` x `--height` pixels, with the
+same layout and legend as the CLI's PNGs. Panels shown binned from a grid
+(see below) are re-read from the data first when zoomed in past the grid, so
+the PNG is never blocky.
+
 The selected samples are loaded into memory once (8 bytes per sample, sorted
 by x). Each zoom or pan re-bins only the visible samples on all cores, in the
 background, while the previous image stretches to the new view. On the 259M-sample
@@ -188,7 +195,7 @@ Flagged data is not plotted, unless an axis is `flag` or `flagrow`.
   `parang`, `vel`, the `ant-*` axes), plus `antenna`, calibration-table axes
   and ephemeris axes
 - `float` data column (FLOAT_DATA), baseline and antenna averaging
-  (`avgbaseline`, `avgantenna`), flagging, locate, and exporting from the GUI
+  (`avgbaseline`, `avgantenna`), flagging and locate
 - Frequency-based spw selection and TaQL (`msselect`)
 - Calibration tables
 
