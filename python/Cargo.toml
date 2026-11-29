@@ -10,5 +10,5 @@ name = "_rustyms"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"] }
+pyo3 = { version = "0.29", features = ["extension-module", "abi3-py38"] }
 rustyms = { path = ".." }

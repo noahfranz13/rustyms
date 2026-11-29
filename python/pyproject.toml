@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "rustyms"
 description = "Fast plotms-style density plots of CASA Measurement Sets"
-requires-python = ">=3.9"
+requires-python = ">=3.8"
 license = "GPL-3.0-or-later"
 dynamic = ["version"]
 classifiers = ["Programming Language :: Rust", "Topic :: Scientific/Engineering :: Astronomy"]

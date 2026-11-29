@@ -83,7 +83,7 @@ system's graphics drivers.
 
    The first build compiles casacore and takes a few minutes. It writes a
    wheel file to `target/wheels/`, e.g.
-   `rustyms-0.1.0-cp39-abi3-manylinux_2_38_x86_64.whl`, holding the Python
+   `rustyms-0.1.0-cp38-abi3-manylinux_2_38_x86_64.whl`, holding the Python
    module and the `rustyms` program.
 
 3. **Find the Python your CASA runs on.** Start CASA (or the Python where you
@@ -104,7 +104,7 @@ system's graphics drivers.
 
    ```python
    import subprocess, sys
-   subprocess.run([sys.executable, "-m", "pip", "install", "/path/to/rustyms/target/wheels/rustyms-0.1.0-cp39-abi3-manylinux_2_38_x86_64.whl"])
+   subprocess.run([sys.executable, "-m", "pip", "install", "/path/to/rustyms/target/wheels/rustyms-0.1.0-cp38-abi3-manylinux_2_38_x86_64.whl"])
    ```
 
 5. **Check it** (in CASA, or that Python):
@@ -120,7 +120,13 @@ your `PATH` runs. To update, pull and rebuild, then reinstall with
 `python3 -m pip install --force-reinstall target/wheels/rustyms-*.whl`. To
 remove it, run `python3 -m pip uninstall rustyms`.
 
-**Sharing a wheel:** one wheel works with any Python 3.9 or newer (check
+If pip says the wheel `is not a supported wheel on this platform`, that
+Python or system is older than the wheel needs: check the Python version
+(`import sys; print(sys.version)`, 3.8 or newer) and, for a wheel built
+elsewhere, the glibc version (`ldd --version`) against the `manylinux_2_NN`
+in the wheel's name. CASA 6.6, for example, runs Python 3.8.
+
+**Sharing a wheel:** one wheel works with any Python 3.8 or newer (check
 CASA's with `import sys; print(sys.version)`). It's built for the system it was built on: Linux on
 the same kind of processor, with a glibc at least as new (2.38 for the
 example name above, from the `manylinux_2_38` in it). For older systems,
