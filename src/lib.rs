@@ -87,6 +87,20 @@ pub struct Progress {
 type Range = (f64, f64);
 const EMPTY: Range = (f64::INFINITY, f64::NEG_INFINITY);
 
+/// Which group a sample is in, so a loaded plot can be narrowed to some
+/// groups without reading again: its spectral window and correlation type,
+/// packed as `spw * 64 + correlation type`. Where samples are grouped only by
+/// correlation (binned panels, or averaging across spws), spw is 0.
+type Facet = usize;
+
+fn facet(spw: usize, corr: i32) -> Facet {
+    spw * 64 + (corr as usize & 63)
+}
+
+fn facet_corr(f: Facet) -> Facet {
+    f & 63
+}
+
 fn extend(r: &mut Range, v: f64) {
     *r = (r.0.min(v), r.1.max(v));
 }
@@ -179,9 +193,9 @@ impl Plan {
 
     /// Fold every plotted sample (averaged, if averaging is on) whose values
     /// are finite into per-thread states from `init`, with `f(state, x, y,
-    /// c, key)`, and return the states. `c` is the color-axis value (0
-    /// without a color axis) and `key` the iteration value (0 without
-    /// iteration). With antenna iteration a baseline's samples are passed
+    /// c, key, facet)`, and return the states. `c` is the color-axis value (0
+    /// without a color axis), `key` the iteration value (0 without
+    /// iteration) and `facet` the sample's spw and correlation (see `Facet`). With antenna iteration a baseline's samples are passed
     /// once for each of its two antennas. `stop` can end the pass early,
     /// with a `Cancelled` error.
     fn fold_points<A: Send>(
@@ -189,17 +203,17 @@ impl Plan {
         progress: Option<&Progress>,
         stop: Option<&(dyn Fn() -> bool + Sync)>,
         init: impl Fn() -> A + Sync,
-        f: impl Fn(&mut A, f64, f64, f64, i64) + Sync,
+        f: impl Fn(&mut A, f64, f64, f64, i64, Facet) + Sync,
     ) -> Result<Vec<A>> {
         let Plan { ms, xaxis, yaxis, caxis, xdc, ydc, cdc, sel, reader, include_flagged, avg, iter, windows, .. } = self;
         let (xaxis, yaxis, caxis, xdc, ydc, cdc, ms, sel, iter, include_flagged) =
             (*xaxis, *yaxis, *caxis, *xdc, *ydc, *cdc, &*ms, &*sel, *iter, *include_flagged);
         let nant = ms.nant();
-        let emit = |a: &mut A, x: f64, y: f64, c: f64, keys: (i64, Option<i64>)| {
+        let emit = |a: &mut A, x: f64, y: f64, c: f64, keys: (i64, Option<i64>), facet: Facet| {
             if x.is_finite() && y.is_finite() && c.is_finite() {
-                f(a, x, y, c, keys.0);
+                f(a, x, y, c, keys.0, facet);
                 if let Some(k) = keys.1 {
-                    f(a, x, y, c, k);
+                    f(a, x, y, c, k, facet);
                 }
             }
         };
@@ -237,7 +251,7 @@ impl Plan {
                                     let keys = iter.map_or((0, None), |it| {
                                         it.keys(nant, ms.scan[r], ms.field[r], row.spw, ms.ant1[r], ms.ant2[r], ms.time[r], types[p])
                                     });
-                                    emit(a, x, y, c, keys);
+                                    emit(a, x, y, c, keys, facet(row.spw, types[p]));
                                 }
                             }
                         }
@@ -255,7 +269,8 @@ impl Plan {
                     let keys = iter.map_or((0, None), |it| {
                         it.keys(nant, ms.scan[r], ms.field[r], pt.spw(), ms.ant1[r], ms.ant2[r], pt.time(), pt.corr_type)
                     });
-                    emit(a, x, y, c, keys);
+                    // Averaged across spws, a sample has no single spw.
+                    emit(a, x, y, c, keys, facet(if avg.spw { 0 } else { pt.spw() }, pt.corr_type));
                 })
             }
         }
@@ -332,8 +347,10 @@ impl Plan {
 
     /// One streaming pass binning each panel's samples into growing grids
     /// of `n` x `n` cells (see grow.rs), with axis ranges known in advance
-    /// where given. Returns the data ranges and, per panel (in `Ranges`
-    /// order), every thread's grid. Continuous color values are summed raw.
+    /// where given: per correlation type with `by_corr`, otherwise one per
+    /// panel. Returns the data ranges and, per panel (in `Ranges` order),
+    /// its groups. Continuous color values are summed raw.
+    #[allow(clippy::too_many_arguments)]
     fn bin_growing(
         &mut self,
         progress: Option<&Progress>,
@@ -341,22 +358,44 @@ impl Plan {
         known: (Option<Range>, Option<Range>),
         color: &ColorBy,
         c0: f64,
-    ) -> Result<(Ranges, Vec<Vec<GrowGrid>>)> {
-        let states = self.fold_points(progress, None, || (Ranges::default(), Vec::<GrowGrid>::new()), |(r, grids), x, y, c, key| {
+        by_corr: bool,
+    ) -> Result<(Ranges, Vec<Vec<GridGroup>>)> {
+        // Per panel: each correlation's group (index into the panel's list, by correlation type).
+        type Panels = Vec<(Vec<usize>, Vec<GridGroup>)>;
+        let init = || (Ranges::default(), Panels::new());
+        let states = self.fold_points(progress, None, init, |(r, panels), x, y, c, key, f| {
             let i = r.add(x, y, c, key);
-            if i == grids.len() {
-                grids.push(GrowGrid::new(n, known));
+            if i == panels.len() {
+                panels.push((vec![usize::MAX; 64], Vec::new()));
             }
-            grids[i].add(x, y, c, color, c0);
+            let (slots, groups) = &mut panels[i];
+            let f = if by_corr { facet_corr(f) } else { 0 };
+            if slots[f] == usize::MAX {
+                slots[f] = groups.len();
+                groups.push(GridGroup { facet: f, grids: vec![GrowGrid::new(n, known)], x: EMPTY, y: EMPTY, n: 0 });
+            }
+            let g = &mut groups[slots[f]];
+            g.grids[0].add(x, y, c, color, c0);
+            extend(&mut g.x, x);
+            extend(&mut g.y, y);
+            g.n += 1;
         })?;
         let mut all = Ranges::default();
-        let mut per_panel: Vec<Vec<GrowGrid>> = Vec::new();
-        for (r, grids) in states {
-            for (i, g) in all.merge(r).into_iter().zip(grids) {
+        let mut per_panel: Vec<Vec<GridGroup>> = Vec::new();
+        for (r, panels) in states {
+            for (i, (_, groups)) in all.merge(r).into_iter().zip(panels) {
                 if i == per_panel.len() {
                     per_panel.push(Vec::new());
                 }
-                per_panel[i].push(g);
+                for g in groups {
+                    match per_panel[i].iter_mut().find(|h| h.facet == g.facet) {
+                        Some(h) => {
+                            h.grids.extend(g.grids);
+                            (h.x, h.y, h.n) = (union(h.x, g.x), union(h.y, g.y), h.n + g.n);
+                        }
+                        None => per_panel[i].push(g),
+                    }
+                }
             }
         }
         Ok((all, per_panel))
@@ -496,7 +535,7 @@ pub fn plot(req: &PlotRequest) -> Result<PlotSummary> {
         if n < 2 * panel_px {
             return plot_two_passes(req, plan);
         }
-        let (ranges, per_panel) = plan.bin_growing(None, n, known, &pre, c0)?;
+        let (ranges, per_panel) = plan.bin_growing(None, n, known, &pre, c0, false)?;
         if ranges.n == 0 {
             bail!("the selection contains no unflagged data to plot");
         }
@@ -524,7 +563,7 @@ pub fn plot(req: &PlotRequest) -> Result<PlotSummary> {
             .par_iter()
             .zip(&specs)
             .zip(&dims)
-            .map(|((&i, s), &(w, h))| merge_grids(&per_panel[i], BinView { x: s.x.range, y: s.y.range, w: w as usize, h: h as usize }, &pre, c0))
+            .map(|((&i, s), &(w, h))| merge_grids(&per_panel[i][0].grids, BinView { x: s.x.range, y: s.y.range, w: w as usize, h: h as usize }, &pre, c0))
             .collect();
         (ranges, specs, grids)
     };
@@ -547,7 +586,7 @@ pub fn plot(req: &PlotRequest) -> Result<PlotSummary> {
 fn plot_two_passes(req: &PlotRequest, mut plan: Plan) -> Result<PlotSummary> {
     let pre = plan.color_by(EMPTY);
     let c0 = plan.c0();
-    let ranges = plan.fold_points(None, None, Ranges::default, |r, x, y, c, key| {
+    let ranges = plan.fold_points(None, None, Ranges::default, |r, x, y, c, key, _| {
         r.add(x, y, c, key);
     })?;
     let mut all = Ranges::default();
@@ -587,6 +626,16 @@ fn plot_two_passes(req: &PlotRequest, mut plan: Plan) -> Result<PlotSummary> {
     grids.iter_mut().for_each(|g| g.normalize(&color, c0));
     let files = plot::draw_pages(&req.plotfile, size, page_title, &plan.layout, &specs, &color, grids)?;
     Ok(PlotSummary { nsamples: all.n, xrange: all.x, yrange: all.y, color, warnings: plan.warnings, npanels: specs.len(), files })
+}
+
+/// One group of a panel's samples (a correlation, or all of them) as binned
+/// by every thread, with the group's data ranges and sample count.
+struct GridGroup {
+    facet: Facet,
+    grids: Vec<GrowGrid>,
+    x: Range,
+    y: Range,
+    n: usize,
 }
 
 /// Merge every thread's growing grid of a panel into view `v`.
@@ -632,7 +681,7 @@ impl Plan {
     ) -> Result<(Vec<Grid>, Ranges)> {
         let k = color.channels();
         let init = || (views.iter().map(|v| Grid::new(v.w, v.h, k)).collect::<Vec<_>>(), None::<(i64, Option<usize>)>, Ranges::default());
-        let states = self.fold_points(progress, stop, init, |(grids, last, ranges), x, y, c, key| {
+        let states = self.fold_points(progress, stop, init, |(grids, last, ranges), x, y, c, key, _| {
             ranges.add(x, y, c, key);
             let j = match *last {
                 Some((k, j)) if k == key => j,
@@ -756,15 +805,20 @@ impl Points {
 /// Samples stored as f32 offsets from `offset` (8 bytes per sample, 12
 /// with a color axis), without losing precision on large values like TIME,
 /// sorted by x so a zoomed view only visits the samples inside its x range.
+/// All of a chunk's samples are in one group (`facet`); `x` and `y` are
+/// their data ranges.
 struct Chunk {
     offset: (f64, f64, f64),
     points: Points,
+    facet: Facet,
+    x: Range,
+    y: Range,
 }
 
 impl Chunk {
     /// A chunk whose offset is this first sample's values.
-    fn new(x: f64, y: f64, c: f64, with_color: bool) -> Self {
-        Chunk { offset: (x, y, c), points: Points::new(with_color) }
+    fn new(x: f64, y: f64, c: f64, with_color: bool, facet: Facet) -> Self {
+        Chunk { offset: (x, y, c), points: Points::new(with_color), facet, x: EMPTY, y: EMPTY }
     }
 
     /// Store a sample. With a categorical color axis (`first_category` is
@@ -781,6 +835,8 @@ impl Chunk {
                 v.push([(x - ox) as f32, (y - oy) as f32, cv]);
             }
         }
+        extend(&mut self.x, x);
+        extend(&mut self.y, y);
     }
 }
 
@@ -789,15 +845,26 @@ impl Chunk {
 /// exactly without reading again.
 struct Drill {
     window: (Range, Range),
-    chunks: Vec<Chunk>,
+    chunks: Vec<Arc<Chunk>>,
+}
+
+/// One correlation's samples of a binned panel: a fine grid, their data
+/// ranges and count.
+struct FacetGrid {
+    facet: Facet,
+    grid: Arc<Grid>,
+    x: Range,
+    y: Range,
+    n: usize,
 }
 
 /// What a panel keeps of its samples.
 enum PanelData {
-    /// All of them, in x-sorted chunks (one per loading thread).
-    Points(Vec<Chunk>),
-    /// Too many samples to keep: a fine grid of them covering `view`.
-    Overview { grid: Grid, view: BinView },
+    /// All of them, in x-sorted chunks (per loading thread and group).
+    Points(Vec<Arc<Chunk>>),
+    /// Too many samples to keep: a fine grid per correlation covering
+    /// `view`, and their sum (`grid`).
+    Overview { facets: Vec<FacetGrid>, grid: Grid, view: BinView },
 }
 
 /// One plot panel: the samples of one iteration value (or all of them).
@@ -819,6 +886,23 @@ impl Panel {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// A panel of these chunks (None if there are no samples).
+    fn of_chunks(key: i64, label: String, chunks: Vec<Arc<Chunk>>) -> Option<Panel> {
+        let n: usize = chunks.iter().map(|c| c.points.len()).sum();
+        let (xrange, yrange) = chunks.iter().fold((EMPTY, EMPTY), |(x, y), c| (union(x, c.x), union(y, c.y)));
+        (n > 0).then_some(Panel { key, label, data: PanelData::Points(chunks), n, xrange, yrange })
+    }
+
+    /// A binned panel of these correlations' grids (None if there are no samples).
+    fn of_grids(key: i64, label: String, facets: Vec<FacetGrid>, view: BinView) -> Option<Panel> {
+        let n: usize = facets.iter().map(|f| f.n).sum();
+        let (xrange, yrange) = facets.iter().fold((EMPTY, EMPTY), |(x, y), f| (union(x, f.x), union(y, f.y)));
+        let k = facets.first().map_or(0, |f| f.grid.k);
+        let grids: Vec<Grid> = facets.iter().map(|f| (*f.grid).clone()).collect();
+        let grid = if grids.len() == 1 { grids.into_iter().next().unwrap() } else { Grid::sum(&grids, view.w, view.h, k) };
+        (n > 0).then_some(Panel { key, label, data: PanelData::Overview { facets, grid, view }, n, xrange, yrange })
+    }
 }
 
 /// A Plan kept to re-read the MS for zoomed-in views of binned panels.
@@ -838,8 +922,14 @@ impl Drop for KeptPlan {
 /// The selected samples, for fast re-binning when zooming: every sample in
 /// memory when they fit, otherwise a fine grid per panel ("binned" panels),
 /// and zooming in further than its resolution re-reads the MS (`refine`).
+///
+/// Samples are kept in groups by spw and correlation (binned: by
+/// correlation), so a plot narrowed to some of them is made without
+/// reading again (`narrowed`).
 pub struct Samples {
-    panels: Vec<Panel>,
+    /// The panels shown, and all those loaded (the same when not narrowed).
+    panels: Arc<Vec<Panel>>,
+    loaded: Arc<Vec<Panel>>,
     pub xrange: Range,
     pub yrange: Range,
     pub xaxis: Axis,
@@ -852,9 +942,16 @@ pub struct Samples {
     pub iterating: bool,
     /// Panel layout and shared ranges: display settings, changeable without reloading.
     display: Mutex<Display>,
-    plan: Option<Mutex<KeptPlan>>,
+    plan: Option<Arc<Mutex<KeptPlan>>>,
     /// Binned panels' samples around the last re-read views, by panel index.
     drills: Mutex<HashMap<usize, Arc<Drill>>>,
+    /// The request the samples were read for, and that MS's metadata.
+    base: PlotRequest,
+    ms: Arc<MsMeta>,
+    /// Whether groups are by spw too (not when binned or averaging across spws).
+    by_spw: bool,
+    /// The groups shown, when narrowed (indexed by `Facet`; None = all).
+    shown: Option<Arc<Vec<bool>>>,
 }
 
 /// How panels are laid out and scaled (plotms gridrows/gridcols, x/yselfscale, shared axes).
@@ -913,8 +1010,9 @@ impl Samples {
         } else {
             None
         };
-        let (panels, cr, kept) = match points {
-            Some((panels, cr)) => (panels, cr, None),
+        let binned = points.is_none();
+        let (panels, cr) = match points {
+            Some(p) => p,
             None => {
                 plan.warnings.push(format!(
                     "the selected samples need more memory ({:.1} GB) than is available ({:.1} GB): showing them binned \
@@ -922,8 +1020,7 @@ impl Samples {
                     most as f64 / 1e9,
                     budget as f64 / 1e9
                 ));
-                let (panels, cr) = Self::load_overview(&mut plan, progress, budget)?;
-                (panels, cr, Some(()))
+                Self::load_overview(&mut plan, progress, budget)?
             }
         };
         if panels.is_empty() {
@@ -933,7 +1030,9 @@ impl Samples {
         let (xr, yr) = (union_of(|p| p.xrange), union_of(|p| p.yrange));
         let color = plan.color_by(cr);
         let (xlabel, ylabel, title) = plan.labels(xr, yr, &color);
+        let panels = Arc::new(panels);
         let mut s = Samples {
+            loaded: panels.clone(),
             panels,
             xrange: xr,
             yrange: yr,
@@ -948,9 +1047,13 @@ impl Samples {
             display: Mutex::new(Display { layout: plan.layout, xselfscale: req.iteration.xselfscale, yselfscale: req.iteration.yselfscale }),
             plan: None,
             drills: Mutex::new(HashMap::new()),
+            base: req.clone(),
+            ms: plan.ms.clone(),
+            by_spw: !binned && !plan.avg.is_some_and(|a| a.spw),
+            shown: None,
         };
-        if kept.is_some() {
-            s.plan = Some(Mutex::new(KeptPlan(Some(plan))));
+        if binned {
+            s.plan = Some(Arc::new(Mutex::new(KeptPlan(Some(plan)))));
         } else {
             drop(plan);
         }
@@ -958,17 +1061,19 @@ impl Samples {
         Ok(s)
     }
 
-    /// Every sample, in memory. With `limit`, stops (with `Cancelled`) once
-    /// there are more samples than that. Returns the panels sorted by key and
-    /// the color-axis range.
+    /// Every sample, in memory, in chunks per thread, panel and group. With
+    /// `limit`, stops (with `Cancelled`) once there are more samples than
+    /// that. Returns the panels sorted by key and the color-axis range.
     fn load_points(plan: &mut Plan, progress: Option<&Progress>, limit: Option<usize>) -> Result<(Vec<Panel>, Range)> {
         let with_color = plan.caxis.is_some();
         // For a categorical color axis, store each sample's palette slot
         // instead of its value, so binning needs no per-sample arithmetic.
         let first_category = plan.caxis.filter(|a| a.is_categorical()).map(|a| plan.categories(a).first().map_or(0, |c| c.0));
+        let nfacets = plan.ms.spw_freqs.len().max(1) * 64;
         struct Acc {
             index: PanelIndex,
-            panels: Vec<(Chunk, Range, Range)>,
+            /// Per panel: chunk index of each group (by `Facet`), and the chunks.
+            panels: Vec<(Vec<u32>, Vec<Chunk>)>,
             cr: Range,
             uncounted: usize,
         }
@@ -976,15 +1081,17 @@ impl Samples {
         let over_limit = || limit.is_some_and(|l| count.load(Ordering::Relaxed) > l);
         let stop: &(dyn Fn() -> bool + Sync) = &over_limit;
         let init = || Acc { index: PanelIndex::default(), panels: Vec::new(), cr: EMPTY, uncounted: 0 };
-        let states = plan.fold_points(progress, limit.map(|_| stop), init, |acc, x, y, c, key| {
+        let states = plan.fold_points(progress, limit.map(|_| stop), init, |acc, x, y, c, key, f| {
             let (i, new) = acc.index.index(key);
             if new {
-                acc.panels.push((Chunk::new(x, y, c, with_color), EMPTY, EMPTY));
+                acc.panels.push((vec![u32::MAX; nfacets], Vec::new()));
             }
-            let (chunk, pxr, pyr) = &mut acc.panels[i];
-            chunk.push(x, y, c, first_category);
-            extend(pxr, x);
-            extend(pyr, y);
+            let (slots, chunks) = &mut acc.panels[i];
+            if slots[f] == u32::MAX {
+                slots[f] = chunks.len() as u32;
+                chunks.push(Chunk::new(x, y, c, with_color, f));
+            }
+            chunks[slots[f] as usize].push(x, y, c, first_category);
             extend(&mut acc.cr, c);
             acc.uncounted += 1;
             if acc.uncounted == 1 << 16 {
@@ -999,22 +1106,20 @@ impl Samples {
             p.sorting.store(true, Ordering::Relaxed);
         }
         let mut index = PanelIndex::default();
-        let mut panels: Vec<(Vec<Chunk>, Range, Range)> = Vec::new();
+        let mut panels: Vec<Vec<Chunk>> = Vec::new();
         let mut cr = EMPTY;
         for s in states {
             cr = union(cr, s.cr);
-            for (&key, (chunk, xr, yr)) in s.index.keys.iter().zip(s.panels) {
+            for (&key, (_, chunks)) in s.index.keys.iter().zip(s.panels) {
                 let (i, new) = index.index(key);
                 if new {
-                    panels.push((Vec::new(), EMPTY, EMPTY));
+                    panels.push(Vec::new());
                 }
-                let p = &mut panels[i];
-                p.0.push(chunk);
-                (p.1, p.2) = (union(p.1, xr), union(p.2, yr));
+                panels[i].extend(chunks);
             }
         }
         // Many chunks: sort them in parallel; few: sort each in parallel.
-        let mut chunks: Vec<&mut Chunk> = panels.iter_mut().flat_map(|p| p.0.iter_mut()).collect();
+        let mut chunks: Vec<&mut Chunk> = panels.iter_mut().flat_map(|p| p.iter_mut()).collect();
         let par = chunks.len() < rayon::current_num_threads();
         let sort = |c: &mut &mut Chunk| {
             c.points.sort(par);
@@ -1025,63 +1130,141 @@ impl Samples {
         let mut panels: Vec<Panel> = panels
             .into_iter()
             .zip(&index.keys)
-            .map(|((chunks, xrange, yrange), &key)| Panel {
-                key,
-                label: plan.iter.map_or_else(String::new, |it| it.label(key, &plan.ms)),
-                n: chunks.iter().map(|c| c.points.len()).sum(),
-                data: PanelData::Points(chunks),
-                xrange,
-                yrange,
+            .filter_map(|(chunks, &key)| {
+                let label = plan.iter.map_or_else(String::new, |it| it.label(key, &plan.ms));
+                Panel::of_chunks(key, label, chunks.into_iter().map(Arc::new).collect())
             })
             .collect();
         panels.sort_by_key(|p| p.key);
         Ok((panels, cr))
     }
 
-    /// Each panel's samples binned on a grid as fine as `budget` bytes allow,
-    /// in one streaming pass (see grow.rs).
+    /// Each panel's samples binned on grids (one per correlation) as fine
+    /// as `budget` bytes allow, in one streaming pass (see grow.rs).
     fn load_overview(plan: &mut Plan, progress: Option<&Progress>, budget: usize) -> Result<(Vec<Panel>, Range)> {
         let pre = plan.color_by(EMPTY);
         let c0 = plan.c0();
-        // Each reading thread has its own grids, then they're merged.
-        let copies = rayon::current_num_threads() + 1;
+        // Each reading thread has its own grids per panel and correlation,
+        // then they're merged; each panel keeps one per correlation and their sum.
+        let ncorr = plan.categories(Axis::Corr).len().max(1);
+        let copies = (rayon::current_num_threads() + 1) * ncorr + 1;
         let cell = 4 * (1 + pre.channels());
         let side = ((budget / (plan.panel_estimate() * copies * cell)) as f64).sqrt().clamp(256.0, 8192.0) as usize;
         let known = match plan.iter {
             None => (plan.known_range(plan.xaxis), plan.known_range(plan.yaxis)),
             Some(_) => (None, None),
         };
-        let (ranges, per_panel) = plan.bin_growing(progress, side, known, &pre, c0)?;
+        let (ranges, per_panel) = plan.bin_growing(progress, side, known, &pre, c0, true)?;
         if ranges.n == 0 {
             return Ok((Vec::new(), EMPTY));
         }
         let color = plan.color_by(ranges.c);
         let (xaxis, yaxis) = (plan.xaxis, plan.yaxis);
-        let grids: Vec<(Grid, BinView)> = per_panel
-            .par_iter()
+        let merged: Vec<(Vec<FacetGrid>, BinView)> = per_panel
+            .into_par_iter()
             .zip(&ranges.panels)
-            .map(|(grids, &(x, y))| {
+            .map(|(groups, &(x, y))| {
                 let view = BinView { x: pad(x, xaxis), y: pad(y, yaxis), w: side, h: side };
-                let mut grid = merge_grids(grids, view, &pre, c0);
-                grid.normalize(&color, c0);
-                (grid, view)
+                let facets = groups
+                    .into_iter()
+                    .map(|g| {
+                        let mut grid = merge_grids(&g.grids, view, &pre, c0);
+                        grid.normalize(&color, c0);
+                        FacetGrid { facet: g.facet, grid: Arc::new(grid), x: g.x, y: g.y, n: g.n }
+                    })
+                    .collect();
+                (facets, view)
             })
             .collect();
-        drop(per_panel);
-        let mut panels: Vec<Panel> = grids
+        let mut panels: Vec<Panel> = merged
             .into_iter()
-            .zip(ranges.index.keys.iter().zip(&ranges.panels))
-            .map(|((grid, view), (&key, &(xrange, yrange)))| Panel {
-                key,
-                label: plan.iter.map_or_else(String::new, |it| it.label(key, &plan.ms)),
-                n: grid.counts.iter().map(|&c| c as usize).sum(),
-                data: PanelData::Overview { grid, view },
-                xrange,
-                yrange,
+            .zip(&ranges.index.keys)
+            .filter_map(|((facets, view), &key)| {
+                Panel::of_grids(key, plan.iter.map_or_else(String::new, |it| it.label(key, &plan.ms)), facets, view)
             })
             .collect();
         panels.sort_by_key(|p| p.key);
         Ok((panels, ranges.c))
+    }
+
+    /// The same plot narrowed to a subset of what's loaded, made without
+    /// reading: when `req` differs from the loaded request only in its
+    /// correlation selection (and, unless the panels are binned or averaged
+    /// across spws, its spw selection), selecting whole spws already loaded,
+    /// with the same channels. None when that's not the case, or nothing
+    /// would be left (load it instead).
+    pub fn narrowed(&self, req: &PlotRequest) -> Option<Samples> {
+        let base = &self.base;
+        let mut same = req.clone();
+        same.selection.correlation = base.selection.correlation.clone();
+        if self.by_spw {
+            same.selection.spw = base.selection.spw.clone();
+        }
+        same.iteration = IterArgs { iteraxis: req.iteration.iteraxis.clone(), ..base.iteration.clone() };
+        if same != *base {
+            return None;
+        }
+        let ms = &*self.ms;
+        let (old, new) = (Selection::new(&base.selection, ms).ok()?, Selection::new(&req.selection, ms).ok()?);
+        // The groups the new selection wants; each spw's channels must be as loaded.
+        let mut keep = vec![false; ms.spw_freqs.len().max(1) * 64];
+        for dd in 0..ms.dd_spw.len() {
+            if new.chans[dd].is_empty() || new.corrs[dd].is_empty() {
+                continue;
+            }
+            if new.chans[dd] != old.chans[dd] {
+                return None;
+            }
+            let types = &ms.pol_corr_types[ms.dd_pol[dd] as usize];
+            for &p in &new.corrs[dd] {
+                if !old.corrs[dd].contains(&p) {
+                    return None;
+                }
+                keep[if self.by_spw { facet(ms.dd_spw[dd] as usize, types[p]) } else { facet_corr(facet(0, types[p])) }] = true;
+            }
+        }
+        let panels: Vec<Panel> = self
+            .loaded
+            .iter()
+            .filter_map(|p| match &p.data {
+                PanelData::Points(chunks) => {
+                    Panel::of_chunks(p.key, p.label.clone(), chunks.iter().filter(|c| keep[c.facet]).cloned().collect())
+                }
+                PanelData::Overview { facets, view, .. } => {
+                    let facets = facets
+                        .iter()
+                        .filter(|f| keep[f.facet])
+                        .map(|f| FacetGrid { facet: f.facet, grid: f.grid.clone(), x: f.x, y: f.y, n: f.n })
+                        .collect();
+                    Panel::of_grids(p.key, p.label.clone(), facets, *view)
+                }
+            })
+            .collect();
+        if panels.is_empty() {
+            return None;
+        }
+        let union_of = |f: fn(&Panel) -> Range| panels.iter().map(f).fold(EMPTY, union);
+        Some(Samples {
+            xrange: union_of(|p| p.xrange),
+            yrange: union_of(|p| p.yrange),
+            panels: Arc::new(panels),
+            loaded: self.loaded.clone(),
+            xaxis: self.xaxis,
+            yaxis: self.yaxis,
+            color: self.color.clone(),
+            xlabel: self.xlabel.clone(),
+            ylabel: self.ylabel.clone(),
+            title: self.title.clone(),
+            warnings: self.warnings.clone(),
+            iterating: self.iterating,
+            display: Mutex::new(self.display()),
+            plan: self.plan.clone(),
+            drills: Mutex::new(HashMap::new()),
+            base: self.base.clone(),
+            ms: self.ms.clone(),
+            by_spw: self.by_spw,
+            shown: Some(Arc::new(keep)),
+        })
     }
 
     /// Total samples over all panels.
@@ -1135,7 +1318,7 @@ impl Samples {
                 Some(Points::Xyc(_)) => self.bin_chunks::<3>(chunks, view),
                 _ => self.bin_chunks::<2>(chunks, view),
             },
-            PanelData::Overview { grid, view: src } => match self.drill(i, view) {
+            PanelData::Overview { grid, view: src, .. } => match self.drill(i, view) {
                 Some(d) => match d.chunks.first().map(|c| &c.points) {
                     Some(Points::Xyc(_)) => self.bin_chunks::<3>(&d.chunks, view),
                     _ => self.bin_chunks::<2>(&d.chunks, view),
@@ -1217,7 +1400,12 @@ impl Samples {
             last: None,
             uncounted: 0,
         };
-        let states = plan.fold_points(progress, Some(stop), init, |acc, x, y, c, key| {
+        let shown = self.shown.as_deref();
+        let states = plan.fold_points(progress, Some(stop), init, |acc, x, y, c, key, f| {
+            // Binned panels are grouped by correlation only.
+            if shown.is_some_and(|s| !s[facet_corr(f)]) {
+                return;
+            }
             let j = match acc.last {
                 Some((k, j)) if k == key => j,
                 _ => {
@@ -1232,7 +1420,7 @@ impl Samples {
             }
             let (wx, wy) = windows[j];
             if x >= wx.0 && x <= wx.1 && y >= wy.0 && y <= wy.1 && count.load(Ordering::Relaxed) <= limit {
-                acc.kept[j].get_or_insert_with(|| Chunk::new(x, y, c, with_color)).push(x, y, c, first_category);
+                acc.kept[j].get_or_insert_with(|| Chunk::new(x, y, c, with_color, 0)).push(x, y, c, first_category);
                 acc.uncounted += 1;
                 if acc.uncounted == 1 << 16 {
                     count.fetch_add(acc.uncounted, Ordering::Relaxed);
@@ -1261,7 +1449,7 @@ impl Samples {
                         c.points.sort(false);
                         c.points.shrink_to_fit();
                     });
-                    drills.insert(i, Arc::new(Drill { window, chunks }));
+                    drills.insert(i, Arc::new(Drill { window, chunks: chunks.into_iter().map(Arc::new).collect() }));
                 }
                 let mut g = Grid::sum(&grids, v.w, v.h, k);
                 g.normalize(&self.color, c0);
@@ -1303,7 +1491,7 @@ impl Samples {
         Ok(())
     }
 
-    fn bin_chunks<const N: usize>(&self, chunks: &[Chunk], v: BinView) -> Grid
+    fn bin_chunks<const N: usize>(&self, chunks: &[Arc<Chunk>], v: BinView) -> Grid
     where
         Points: AsPoints<N>,
     {
@@ -1525,16 +1713,17 @@ mod tests {
         let offset = points[0];
         let mut xy: Vec<[f32; 2]> = points.iter().map(|&(x, y)| [(x - offset.0) as f32, (y - offset.1) as f32]).collect();
         xy.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-        let chunk = Chunk { offset: (offset.0, offset.1, 0.0), points: Points::Xy(xy) };
+        let chunk = Arc::new(Chunk { offset: (offset.0, offset.1, 0.0), points: Points::Xy(xy), facet: 0, x: EMPTY, y: EMPTY });
         Samples {
-            panels: vec![Panel {
+            loaded: Arc::new(Vec::new()),
+            panels: Arc::new(vec![Panel {
                 key: 0,
                 label: String::new(),
                 n: points.len(),
                 data: PanelData::Points(vec![chunk]),
                 xrange: (0.0, 0.0),
                 yrange: (0.0, 0.0),
-            }],
+            }]),
             xrange: (0.0, 0.0),
             yrange: (0.0, 0.0),
             xaxis: Axis::Time,
@@ -1548,6 +1737,23 @@ mod tests {
             display: Mutex::new(Display { layout: Layout { rows: 1, cols: 1, xshared: false, yshared: false }, xselfscale: false, yselfscale: false }),
             drills: Mutex::new(HashMap::new()),
             plan: None,
+            base: PlotRequest {
+                vis: "test.ms".into(),
+                xaxis: "time".into(),
+                yaxis: "amp".into(),
+                xdatacolumn: "data".into(),
+                ydatacolumn: "data".into(),
+                coloraxis: String::new(),
+                selection: Default::default(),
+                averaging: Default::default(),
+                iteration: Default::default(),
+                plotfile: "test.png".into(),
+                width: 0,
+                height: 0,
+            },
+            ms: Arc::new(MsMeta::default()),
+            by_spw: true,
+            shown: None,
         }
     }
 
@@ -1590,7 +1796,7 @@ mod tests {
                 .collect();
             xyc.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
             let mut s = samples(&[(0.0, 0.0)]);
-            s.panels[0].data = PanelData::Points(vec![Chunk { offset, points: Points::Xyc(xyc) }]);
+            Arc::get_mut(&mut s.panels).unwrap()[0].data = PanelData::Points(vec![Arc::new(Chunk { offset, points: Points::Xyc(xyc), facet: 0, x: EMPTY, y: EMPTY })]);
             s.color = color.clone();
             let mem = s.bin(0, (0.0, 2.0), (0.0, 2.0), 2, 2);
             assert_eq!(mem.counts, stream.counts);
@@ -1611,10 +1817,10 @@ mod tests {
                 let off = (c[0].0, c[0].1, 0.0);
                 let mut xy: Vec<[f32; 2]> = c.iter().map(|&(x, y)| [(x - off.0) as f32, (y - off.1) as f32]).collect();
                 xy.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-                Chunk { offset: off, points: Points::Xy(xy) }
+                Arc::new(Chunk { offset: off, points: Points::Xy(xy), facet: 0, x: EMPTY, y: EMPTY })
             })
             .collect();
-        split.panels[0].data = PanelData::Points(chunks);
+        Arc::get_mut(&mut split.panels).unwrap()[0].data = PanelData::Points(chunks);
         for xr in [(t0, t0 + 4.0), (t0 + 1.0, t0 + 2.5)] {
             assert_eq!(one.bin(0, xr, (0.0, 2.0), 40, 20).counts, split.bin(0, xr, (0.0, 2.0), 40, 20).counts);
         }

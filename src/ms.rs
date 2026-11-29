@@ -40,6 +40,7 @@ pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
     Some(fp)
 }
 
+#[derive(Default)]
 pub struct MsMeta {
     pub nrow: usize,
     pub columns: HashSet<String>,

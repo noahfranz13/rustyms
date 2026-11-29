@@ -122,6 +122,14 @@ each zoom step re-draws in about 80–140 ms on a 12-core laptop CPU.
 
 - **Grid and range settings** (grid rows and columns, "same x/y range",
   shared axes) apply to the shown plot right away, without reading anything.
+- **Narrowing the correlation or spw selection** (say from everything to
+  `LL`, or to a few whole spws) makes the new plot from the loaded samples,
+  without reading: samples are kept grouped by spw and correlation. Widening
+  back to anything within what was loaded works the same way. Panels shown
+  binned (below) are grouped by correlation only, so only the correlation
+  narrows that way there. On the 141 GB MS below, going from all
+  correlations to `LL` takes about 0.1 s instead of a 40 s reload. Pressing
+  Plot without changing anything reloads.
 - **The MS's metadata** (the main table's scalar columns and the subtables)
   is reused by the next plot of the same MS while its files are unchanged.
 - **The selection's raw data** (its visibilities, plus FLAG, WEIGHT, SIGMA and
@@ -144,7 +152,7 @@ RUSTYMS_MAX_MEMORY=12 rustyms my.ms --gui
 ```
 
 When the selection could need more than that, each panel instead keeps the
-samples binned on a fine grid (up to 8192 x 8192), filled in one pass over
+samples binned on fine grids (one per correlation, up to 8192 x 8192), filled in one pass over
 the data (see "How plots are binned" below). Zooming and panning resample
 that grid, which is instant. Once a view is zoomed in beyond the grid's
 resolution and stays put for a moment, rustyms re-reads the data in the
@@ -251,6 +259,10 @@ ranges to float32 precision:
   sample may land more than a pixel from where exact binning puts it, and a
   zoomed-in view re-read from the MS must bin like the in-memory samples, as
   must a smaller view inside it binned from the samples kept around it.
+- The Rust test `tests/narrow.rs` checks that narrowing a loaded plot to
+  fewer correlations or spws (in memory and binned), and widening it back,
+  gives what loading that selection gives, and that other selection changes
+  aren't treated as narrowing.
 - The Rust test `tests/cache.rs` checks that plots read through the GUI's
   raw-data cache (other axes, a narrower selection, averaging) match the same
   plots read from disk, and that they used the cache rather than rebuilding it.

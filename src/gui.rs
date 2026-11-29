@@ -221,6 +221,35 @@ struct App {
 }
 
 impl App {
+    /// Show the form's plot: narrowed from the loaded samples when it only
+    /// selects fewer correlations or spws (no reading), otherwise loaded.
+    /// Pressing Plot with nothing changed reloads.
+    fn plot(&mut self, ctx: &egui::Context) {
+        if let Some(s) = &self.shown
+            && self.form != s.req
+        {
+            let t0 = Instant::now();
+            if let Some(narrowed) = s.samples.narrowed(&self.form) {
+                let samples = Arc::new(narrowed);
+                let secs = t0.elapsed().as_secs_f64();
+                self.shown = Some(Shown {
+                    req: self.form.clone(),
+                    binner: Binner::new(samples.clone(), ctx.clone()),
+                    samples,
+                    page: 0,
+                    textures: HashMap::new(),
+                    requested: HashMap::new(),
+                    reset_view: true,
+                    load_secs: secs,
+                    bin_millis: 0.0,
+                });
+                self.error = None;
+                return;
+            }
+        }
+        self.start_load(ctx);
+    }
+
     fn start_load(&mut self, ctx: &egui::Context) {
         let req = self.form.clone();
         let progress = Arc::new(Progress::default());
@@ -464,7 +493,7 @@ impl App {
             // Enter plots, unless it's confirming the PNG file name.
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ui.memory(|m| m.has_focus(Id::unique(PNG_PATH_ID)));
             if plot_clicked || (self.loading.is_none() && enter) {
-                self.start_load(ui.ctx());
+                self.plot(ui.ctx());
             }
             if ui.add_enabled(self.shown.is_some(), egui::Button::new("Reset zoom")).clicked()
                 && let Some(s) = &mut self.shown
