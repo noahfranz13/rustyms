@@ -33,6 +33,103 @@ rustyms my.ms --xaxis uvwave --yaxis amp --ydatacolumn corrected \
 
 Run `rustyms --help` for all options. Parameter names follow plotms.
 
+### Python and CASA
+
+rustyms can also be called from Python, for example inside CASA:
+
+```python
+import rustyms
+
+summary = rustyms.plot("my.ms", xaxis="uvwave", yaxis="amp", ydatacolumn="corrected",
+                       spw="0:10~50", correlation="RR,LL", avgchannel=4,
+                       plotfile="amp_uvwave.png")
+print(summary["nsamples"], summary["files"])
+
+rustyms.plot("my.ms", xaxis="time", yaxis="amp", gui=True)  # interactive window
+```
+
+`rustyms.plot` takes the same parameters as the command line, as keyword
+arguments with the same defaults (`help(rustyms.plot)` lists them).
+Selections also accept numbers and lists (`spw=[0, 2]`, `scan=3`). It
+returns a summary dict: `nsamples`, `npanels`, `files` (the PNGs written),
+`xrange`, `yrange`, `color`, `warnings` (also issued as Python warnings) and
+`seconds`. Bad arguments or unreadable data raise `RuntimeError`.
+
+With `gui=True` it opens the interactive window as a separate program and
+returns its process (a `subprocess.Popen`) right away, so CASA stays usable
+while the window is open. The window runs as the `rustyms` program installed
+with the package, rather than inside Python: Pythons that bundle their own
+libraries (conda's, CASA's) can load X11 libraries that don't work with the
+system's graphics drivers.
+
+#### Installing the Python package
+
+1. **Get the tools.** You need Rust (from [rustup.rs](https://rustup.rs)), a C++
+   compiler (e.g. `g++`, for the casacore that rubbl bundles) and
+   [maturin](https://www.maturin.rs), which builds Python packages from Rust:
+
+   ```bash
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   python3 -m pip install maturin
+   ```
+
+2. **Get the code and build the package:**
+
+   ```bash
+   git clone https://github.com/noahfranz13/rustyms.git
+   cd rustyms
+   ./python/build_wheel.sh
+   ```
+
+   The first build compiles casacore and takes a few minutes. It writes a
+   wheel file to `target/wheels/`, e.g.
+   `rustyms-0.1.0-cp39-abi3-manylinux_2_38_x86_64.whl`, holding the Python
+   module and the `rustyms` program.
+
+3. **Find the Python your CASA runs on.** Start CASA (or the Python where you
+   `import casatools`) and run:
+
+   ```python
+   import sys; print(sys.executable)
+   ```
+
+4. **Install the wheel with that Python's pip,** using the path it printed:
+
+   ```bash
+   /path/to/that/python3 -m pip install target/wheels/rustyms-*.whl
+   ```
+
+   For a monolithic CASA (the `casa` tarball), you can also do it from inside
+   CASA, which uses CASA's own Python:
+
+   ```python
+   import subprocess, sys
+   subprocess.run([sys.executable, "-m", "pip", "install", "/path/to/rustyms/target/wheels/rustyms-0.1.0-cp39-abi3-manylinux_2_38_x86_64.whl"])
+   ```
+
+5. **Check it** (in CASA, or that Python):
+
+   ```python
+   import rustyms
+   help(rustyms.plot)
+   ```
+
+Installing also puts the `rustyms` command in that Python's `bin` folder. If
+you installed the command with `cargo install` too, whichever comes first on
+your `PATH` runs. To update, pull and rebuild, then reinstall with
+`python3 -m pip install --force-reinstall target/wheels/rustyms-*.whl`. To
+remove it, run `python3 -m pip uninstall rustyms`.
+
+**Sharing a wheel:** one wheel works with any Python 3.9 or newer (check
+CASA's with `import sys; print(sys.version)`). It's built for the system it was built on: Linux on
+the same kind of processor, with a glibc at least as new (2.38 for the
+example name above, from the `manylinux_2_38` in it). For older systems,
+such as many clusters, build it on one of those machines. Only Linux has
+been tested.
+
+rustyms bundles its own copy of casacore (through rubbl, with renamed
+symbols), so it works alongside casatools in the same session.
+
 ### Color axis
 
 By default pixels are colored by how many samples land in them. `--coloraxis`

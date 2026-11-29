@@ -1,0 +1,20 @@
+[build-system]
+requires = ["maturin>=1.5,<2"]
+build-backend = "maturin"
+
+[project]
+name = "rustyms"
+description = "Fast plotms-style density plots of CASA Measurement Sets"
+requires-python = ">=3.9"
+license = "GPL-3.0-or-later"
+dynamic = ["version"]
+classifiers = ["Programming Language :: Rust", "Topic :: Scientific/Engineering :: Astronomy"]
+
+[tool.maturin]
+# The rustyms/ package here wraps the compiled rustyms._rustyms module.
+module-name = "rustyms._rustyms"
+python-source = "."
+features = ["pyo3/extension-module"]
+# The rustyms program, which build_wheel.sh copies here, is installed with
+# the package (into the environment's scripts folder) to open the window.
+data = "rustyms.data"

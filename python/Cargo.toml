@@ -1,0 +1,14 @@
+[package]
+name = "rustyms-python"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+# Imported as rustyms._rustyms; the rustyms Python package wraps it.
+name = "_rustyms"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["extension-module", "abi3-py39"] }
+rustyms = { path = ".." }
