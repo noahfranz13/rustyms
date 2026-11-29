@@ -80,6 +80,15 @@ fn binned_matches_in_memory() {
         let moved: u64 = exact.counts.iter().zip(&refined.counts).map(|(&a, &b)| a.abs_diff(b) as u64).sum();
         assert!(moved * 1000 <= total(&exact), "{case}: {moved} of {} samples in other pixels", total(&exact));
         assert!(total(&exact).abs_diff(total(&refined)) * 1000 <= total(&exact), "{case}");
+
+        // Re-reading kept the samples around that view: a smaller view
+        // inside it bins from memory, exactly, without re-reading.
+        let inner = |r: (f64, f64)| (r.0 + 0.2 * (r.1 - r.0), r.0 + 0.7 * (r.1 - r.0));
+        let (x, y) = (inner(view.x), inner(view.y));
+        assert!(!bin.needs_refine(0, x, y, 300, 200), "{case}: samples around the re-read view weren't kept");
+        let (exact, kept) = (mem.bin(0, x, y, 300, 200), bin.bin(0, x, y, 300, 200));
+        let moved: u64 = exact.counts.iter().zip(&kept.counts).map(|(&a, &b)| a.abs_diff(b) as u64).sum();
+        assert!(moved * 1000 <= total(&exact), "{case}: {moved} of {} kept samples in other pixels", total(&exact));
     }
 }
 

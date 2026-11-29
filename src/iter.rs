@@ -4,7 +4,7 @@ use crate::ms::{MsMeta, corr_name, mjd_sec_to_date_time};
 use anyhow::{Result, bail};
 
 /// Iteration and grid layout options, mirroring plotms.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct IterArgs {
     /// "" or "none" for no iteration; otherwise one of [`ITERAXIS_NAMES`].
     pub iteraxis: String,

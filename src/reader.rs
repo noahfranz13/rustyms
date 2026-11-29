@@ -12,6 +12,8 @@ use anyhow::{Context, Result, bail};
 use rubbl_casatables::{CasaScalarData, Complex, Table, TableOpenMode};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use rayon::prelude::*;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, mpsc};
 
 /// Rows per block: a few MB of visibilities, a few casacore tiles high.
@@ -79,6 +81,11 @@ pub(crate) struct RowReader {
     uvw: bool,
     /// Data files of the big columns read, and their sizes, for prefetching.
     files: Vec<(CString, u64)>,
+    path: PathBuf,
+    /// The cached cells this reader reads from instead of the MS (see `RowCache`).
+    cache: Option<Arc<RowCache>>,
+    /// A cache being filled with the blocks this reader reads.
+    building: Option<RowCache>,
 }
 
 impl RowReader {
@@ -124,6 +131,9 @@ impl RowReader {
             table: Table::open(path, TableOpenMode::Read)?,
             blocks,
             files,
+            path: path.to_path_buf(),
+            cache: None,
+            building: None,
             weight: uses(Axis::Wt) || uses(Axis::WtAmp) || (uses(Axis::WtSp) && !has_wtsp) || avg_corrected,
             sigma: uses(Axis::Sigma) || (uses(Axis::SigmaSp) && !has_sigmasp) || avg_raw,
             wtsp: has_wtsp && (uses(Axis::WtSp) || avg_corrected),
@@ -168,12 +178,104 @@ impl RowReader {
         b.n = n;
         b.ncorr = ncorr;
         b.ncell = ncorr * nchan;
-        if self.fill(b, nchan, false).is_err() {
+        if let Some(cache) = &self.cache {
+            self.fill_from_cache(b, &cache.clone());
+        } else if self.fill(b, nchan, false).is_err() {
             // e.g. a column whose cells don't match the spectral setup: one row at a time.
             self.fill(b, nchan, true)
                 .with_context(|| format!("reading rows {r0}..{} of {}", r0 + n, self.table.file_name().unwrap_or_default()))?;
         }
         Ok(())
+    }
+
+    /// Fill `b`'s rows from the cache (which holds all of them).
+    fn fill_from_cache(&self, b: &mut Block, c: &RowCache) {
+        fn copy<T: Copy>(out: &mut Vec<T>, src: &[T], starts: &[usize], rows: &[u32], n: usize) {
+            out.clear();
+            for &i in rows {
+                let s = starts[i as usize];
+                out.extend_from_slice(&src[s..s + n]);
+            }
+        }
+        let rows = &c.index[b.r0..b.r0 + b.n];
+        let (nc, np) = (b.ncell, b.ncorr);
+        for (i, v) in b.vis.iter_mut().enumerate() {
+            match self.vis.iter().any(|col| *col as usize == i) {
+                true => copy(v, &c.vis[i], &c.cell_start, rows, nc),
+                false => v.clear(),
+            }
+        }
+        copy(&mut b.flag, &c.flag, &c.cell_start, rows, nc);
+        let opt = [
+            (self.weight, &mut b.weight, &c.weight, &c.corr_start, np),
+            (self.sigma, &mut b.sigma, &c.sigma, &c.corr_start, np),
+            (self.wtsp, &mut b.wtsp, &c.wtsp_data, &c.cell_start, nc),
+            (self.sigmasp, &mut b.sigmasp, &c.sigmasp_data, &c.cell_start, nc),
+        ];
+        for (needed, out, src, starts, n) in opt {
+            if needed { copy(out, src, starts, rows, n) } else { out.clear() }
+        }
+        b.uvw.clear();
+        if self.uvw {
+            b.uvw.extend(rows.iter().flat_map(|&i| c.uvw[3 * i as usize..3 * i as usize + 3].iter().copied()));
+        }
+    }
+
+    /// Read from the GUI's row cache from now on if it holds every row
+    /// `want`s and every column this reader needs. Returns whether it does.
+    pub fn use_cache(&mut self, ms: &MsMeta, want: &(dyn Fn(usize) -> bool + Sync)) -> bool {
+        if self.building.is_some() {
+            return false;
+        }
+        let cache = ROW_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        self.cache = cache.filter(|c| {
+            c.path == self.path
+                && crate::ms::fingerprint(&self.path) == Some(c.fingerprint)
+                && c.index.len() == ms.nrow
+                && self.vis.iter().all(|v| c.vis_cols.contains(v))
+                && (!self.wtsp || c.wtsp)
+                && (!self.sigmasp || c.sigmasp)
+                && (0..ms.nrow).into_par_iter().all(|r| !want(r) || c.index[r] != u32::MAX)
+        });
+        self.cache.is_some()
+    }
+
+    /// Bytes a cache of the rows `want`s, with the columns this reader needs, would take.
+    pub fn cache_bytes(&self, ms: &MsMeta, want: &(dyn Fn(usize) -> bool + Sync)) -> usize {
+        let per_cell = 8 * self.vis.len() + 1 + 4 * (self.wtsp as usize + self.sigmasp as usize);
+        let per_ddid: Vec<usize> = (0..ms.dd_spw.len())
+            .map(|dd| {
+                let ncorr = ms.pol_corr_types[ms.dd_pol[dd] as usize].len();
+                ncorr * ms.spw_freqs[ms.dd_spw[dd] as usize].len() * per_cell + 8 * ncorr + 24 + 16
+            })
+            .collect();
+        4 * ms.nrow + (0..ms.nrow).into_par_iter().filter(|&r| want(r)).map(|r| per_ddid[ms.ddid[r] as usize]).sum::<usize>()
+    }
+
+    /// Start keeping the blocks read from now on in a new row cache (also
+    /// reading the small columns it always holds).
+    pub fn start_cache(&mut self, ms: &MsMeta) {
+        let Some(fingerprint) = crate::ms::fingerprint(&self.path) else { return };
+        (self.weight, self.sigma, self.uvw) = (true, true, true);
+        self.building = Some(RowCache {
+            path: self.path.clone(),
+            fingerprint,
+            vis_cols: self.vis.clone(),
+            wtsp: self.wtsp,
+            sigmasp: self.sigmasp,
+            index: vec![u32::MAX; ms.nrow],
+            ..Default::default()
+        });
+    }
+
+    /// Make the cache being built the GUI's row cache (when the pass that
+    /// filled it read every wanted row), or drop it.
+    pub fn finish_cache(&mut self, complete: bool) {
+        if let Some(c) = self.building.take()
+            && complete
+        {
+            *ROW_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(c));
+        }
     }
 
     fn fill(&mut self, b: &mut Block, nchan: usize, per_row: bool) -> Result<()> {
@@ -277,6 +379,93 @@ fn tile_file(path: &std::path::Path, blocks: &mut BlockTable, col: &str) -> Opti
     Some((CString::new(file.path().to_string_lossy().as_bytes()).ok()?, size))
 }
 
+/// The raw cells of an MS's selected rows, kept in memory by the GUI (only
+/// when they fit alongside the plotted samples), so another plot of the same
+/// rows and columns reads memory instead of the disk. FLAG, WEIGHT, SIGMA
+/// and UVW are always kept; visibility and spectral weight columns are those
+/// the plot that built it needed.
+#[derive(Default)]
+pub(crate) struct RowCache {
+    path: PathBuf,
+    fingerprint: crate::ms::Fingerprint,
+    vis_cols: Vec<Column>,
+    wtsp: bool,
+    sigmasp: bool,
+    /// Per MS row: its position among the cached rows, or u32::MAX.
+    index: Vec<u32>,
+    /// Per cached row: where its cells, and its per-correlation values, start.
+    cell_start: Vec<usize>,
+    corr_start: Vec<usize>,
+    vis: [Vec<Complex<f32>>; 3],
+    flag: Vec<bool>,
+    weight: Vec<f32>,
+    sigma: Vec<f32>,
+    wtsp_data: Vec<f32>,
+    sigmasp_data: Vec<f32>,
+    uvw: Vec<f64>,
+}
+
+impl RowCache {
+    /// Add a block read from the MS.
+    fn append(&mut self, b: &Block) {
+        let (nc, np) = (b.ncell, b.ncorr);
+        for k in 0..b.n {
+            if self.index[b.r0 + k] != u32::MAX {
+                continue;
+            }
+            self.index[b.r0 + k] = self.cell_start.len() as u32;
+            self.cell_start.push(self.flag.len());
+            self.corr_start.push(self.weight.len());
+            for c in &self.vis_cols {
+                let i = *c as usize;
+                self.vis[i].extend_from_slice(&b.vis[i][k * nc..(k + 1) * nc]);
+            }
+            self.flag.extend_from_slice(&b.flag[k * nc..(k + 1) * nc]);
+            self.weight.extend_from_slice(&b.weight[k * np..(k + 1) * np]);
+            self.sigma.extend_from_slice(&b.sigma[k * np..(k + 1) * np]);
+            if self.wtsp {
+                self.wtsp_data.extend_from_slice(&b.wtsp[k * nc..(k + 1) * nc]);
+            }
+            if self.sigmasp {
+                self.sigmasp_data.extend_from_slice(&b.sigmasp[k * nc..(k + 1) * nc]);
+            }
+            self.uvw.extend_from_slice(&b.uvw[3 * k..3 * k + 3]);
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        4 * self.index.len()
+            + 16 * self.cell_start.len()
+            + self.vis.iter().map(|v| 8 * v.len()).sum::<usize>()
+            + self.flag.len()
+            + 4 * (self.weight.len() + self.sigma.len() + self.wtsp_data.len() + self.sigmasp_data.len())
+            + 8 * self.uvw.len()
+    }
+}
+
+/// The GUI's row cache (see `RowCache`), when it's on.
+static ROW_CACHE: Mutex<Option<Arc<RowCache>>> = Mutex::new(None);
+static ROW_CACHE_ON: AtomicBool = AtomicBool::new(false);
+
+/// Turn on the row cache (the GUI does; one-off plots gain nothing from it).
+pub fn enable_row_cache() {
+    ROW_CACHE_ON.store(true, Ordering::Relaxed);
+}
+
+pub(crate) fn row_cache_on() -> bool {
+    ROW_CACHE_ON.load(Ordering::Relaxed)
+}
+
+/// Free the row cache.
+pub(crate) fn drop_row_cache() {
+    *ROW_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Size of the row cache in bytes (0 without one).
+pub(crate) fn row_cache_bytes() -> usize {
+    ROW_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |c| c.bytes())
+}
+
 /// Returned (as an error) when `stop` asked a pass to end early.
 #[derive(Debug)]
 pub struct Cancelled;
@@ -316,7 +505,10 @@ pub(crate) fn par_blocks<W: Send>(
     // Used blocks come back for reuse, so their buffers aren't reallocated.
     let (free_tx, free_rx) = mpsc::channel::<Arc<Block>>();
     let (pos, done) = (AtomicUsize::new(0), AtomicBool::new(false));
-    let files = std::mem::take(&mut reader.files);
+    if row_cache_on() {
+        reader.use_cache(ms, want);
+    }
+    let files = if reader.cache.is_some() { Vec::new() } else { std::mem::take(&mut reader.files) };
     let result = std::thread::scope(|s| {
         if !files.is_empty() {
             s.spawn(|| prefetch(&files, ms, want, &pos, &done));
@@ -355,6 +547,9 @@ pub(crate) fn par_blocks<W: Send>(
                 spare.extend(free_rx.try_iter().filter_map(|b| Arc::try_unwrap(b).ok()));
                 let mut b = spare.pop().unwrap_or_default();
                 reader.read_block(ms, r, want, &mut b)?;
+                if let Some(c) = &mut reader.building {
+                    c.append(&b);
+                }
                 r = b.r0 + b.n;
                 let b = Arc::new(b);
                 for tx in &txs {
@@ -373,6 +568,8 @@ pub(crate) fn par_blocks<W: Send>(
         }
         read.map(|_| states)
     });
-    reader.files = files;
+    if !files.is_empty() {
+        reader.files = files;
+    }
     result
 }

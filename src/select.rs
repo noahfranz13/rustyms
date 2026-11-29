@@ -18,7 +18,7 @@ use anyhow::{Context, Result, bail};
 
 const C_M_PER_S: f64 = 299_792_458.0;
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct SelectionArgs {
     pub field: String,
     pub spw: String,

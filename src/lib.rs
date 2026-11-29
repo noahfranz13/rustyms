@@ -18,6 +18,17 @@ mod plot;
 mod reader;
 pub mod select;
 
+/// Keep the raw data of the last plot's selection in memory when it fits, so
+/// the next plot of the same rows doesn't read the disk (the GUI turns it on).
+pub fn enable_row_cache() {
+    reader::enable_row_cache();
+}
+
+/// Bytes held by the row cache (0 when there's none).
+pub fn row_cache_bytes() -> usize {
+    reader::row_cache_bytes()
+}
+
 use anyhow::{Context, Result, bail};
 use average::{AvgArgs, Averaging};
 use axis::{Axis, RowData, value};
@@ -32,10 +43,10 @@ use select::{Selection, SelectionArgs};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Everything needed to make one plot, mirroring plotms parameters.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PlotRequest {
     pub vis: PathBuf,
     pub xaxis: String,
@@ -109,7 +120,7 @@ impl PanelIndex {
 
 /// A validated plot request: parsed axes, data columns, selection, and an open reader.
 struct Plan {
-    ms: MsMeta,
+    ms: Arc<MsMeta>,
     xaxis: Axis,
     yaxis: Axis,
     caxis: Option<Axis>,
@@ -130,7 +141,7 @@ struct Plan {
 
 impl Plan {
     fn new(req: &PlotRequest) -> Result<Self> {
-        let ms = MsMeta::load(&req.vis)?;
+        let ms = MsMeta::load_cached(&req.vis)?;
         let mut warnings = Vec::new();
         let (xaxis, yaxis) = (Axis::parse(&req.xaxis)?, Axis::parse(&req.yaxis)?);
         let caxis = match req.coloraxis.trim().to_lowercase().as_str() {
@@ -750,6 +761,37 @@ struct Chunk {
     points: Points,
 }
 
+impl Chunk {
+    /// A chunk whose offset is this first sample's values.
+    fn new(x: f64, y: f64, c: f64, with_color: bool) -> Self {
+        Chunk { offset: (x, y, c), points: Points::new(with_color) }
+    }
+
+    /// Store a sample. With a categorical color axis (`first_category` is
+    /// its first value), the color is stored as the sample's palette slot.
+    fn push(&mut self, x: f64, y: f64, c: f64, first_category: Option<i64>) {
+        let (ox, oy, oc) = self.offset;
+        match &mut self.points {
+            Points::Xy(v) => v.push([(x - ox) as f32, (y - oy) as f32]),
+            Points::Xyc(v) => {
+                let cv = match first_category {
+                    Some(min) => color::palette_slot(c.round() as i64, min) as f32,
+                    None => (c - oc) as f32,
+                };
+                v.push([(x - ox) as f32, (y - oy) as f32, cv]);
+            }
+        }
+    }
+}
+
+/// A binned panel's samples inside `window` (x range, y range), kept in
+/// memory after re-reading a zoomed-in view, so views inside it are binned
+/// exactly without reading again.
+struct Drill {
+    window: (Range, Range),
+    chunks: Vec<Chunk>,
+}
+
 /// What a panel keeps of its samples.
 enum PanelData {
     /// All of them, in x-sorted chunks (one per loading thread).
@@ -808,10 +850,25 @@ pub struct Samples {
     pub title: String,
     pub warnings: Vec<String>,
     pub iterating: bool,
+    /// Panel layout and shared ranges: display settings, changeable without reloading.
+    display: Mutex<Display>,
+    plan: Option<Mutex<KeptPlan>>,
+    /// Binned panels' samples around the last re-read views, by panel index.
+    drills: Mutex<HashMap<usize, Arc<Drill>>>,
+}
+
+/// How panels are laid out and scaled (plotms gridrows/gridcols, x/yselfscale, shared axes).
+#[derive(Clone, Copy, Debug)]
+pub struct Display {
     pub layout: Layout,
     pub xselfscale: bool,
     pub yselfscale: bool,
-    plan: Option<Mutex<KeptPlan>>,
+}
+
+impl Display {
+    fn new(it: &IterArgs, iterating: bool, warnings: &mut Vec<String>) -> Self {
+        Display { layout: Layout::new(it, iterating, warnings), xselfscale: it.xselfscale, yselfscale: it.yselfscale }
+    }
 }
 
 impl Samples {
@@ -825,10 +882,27 @@ impl Samples {
         if plan.iter == Some(IterAxis::Antenna) {
             per_sample *= 2; // each sample is in two panels
         }
-        let budget = memory_budget();
         let most = plan.max_samples() * per_sample;
-        let points = if most <= budget {
-            Some(Self::load_points(&mut plan, progress, None)?)
+        // In the GUI, read the selection's raw cells from the row cache when
+        // it holds them; otherwise keep them while reading, if they fit
+        // alongside the samples, for the next plot.
+        let mut building = false;
+        if reader::row_cache_on() {
+            let Plan { ms, sel, reader, include_flagged, .. } = &mut plan;
+            let want = |r: usize| sel.row_selected(ms, r) && (*include_flagged || !ms.flag_row[r]);
+            if !reader.use_cache(ms, &want) {
+                reader::drop_row_cache();
+                if most + reader.cache_bytes(ms, &want) <= memory_budget() {
+                    reader.start_cache(ms);
+                    building = true;
+                }
+            }
+        }
+        let budget = memory_budget();
+        let points = if most <= budget || building {
+            let p = Self::load_points(&mut plan, progress, None)?;
+            plan.reader.finish_cache(true);
+            Some(p)
         } else if plan.avg.is_some() {
             // Averaging shrinks the data by an amount that's hard to predict: try, and stop if it's too much.
             match Self::load_points(&mut plan, progress, Some(budget / per_sample)) {
@@ -871,10 +945,9 @@ impl Samples {
             title,
             warnings: std::mem::take(&mut plan.warnings),
             iterating: plan.iter.is_some(),
-            layout: plan.layout,
-            xselfscale: req.iteration.xselfscale,
-            yselfscale: req.iteration.yselfscale,
+            display: Mutex::new(Display { layout: plan.layout, xselfscale: req.iteration.xselfscale, yselfscale: req.iteration.yselfscale }),
             plan: None,
+            drills: Mutex::new(HashMap::new()),
         };
         if kept.is_some() {
             s.plan = Some(Mutex::new(KeptPlan(Some(plan))));
@@ -906,20 +979,10 @@ impl Samples {
         let states = plan.fold_points(progress, limit.map(|_| stop), init, |acc, x, y, c, key| {
             let (i, new) = acc.index.index(key);
             if new {
-                acc.panels.push((Chunk { offset: (x, y, c), points: Points::new(with_color) }, EMPTY, EMPTY));
+                acc.panels.push((Chunk::new(x, y, c, with_color), EMPTY, EMPTY));
             }
             let (chunk, pxr, pyr) = &mut acc.panels[i];
-            let (ox, oy, oc) = chunk.offset;
-            match &mut chunk.points {
-                Points::Xy(v) => v.push([(x - ox) as f32, (y - oy) as f32]),
-                Points::Xyc(v) => {
-                    let cv = match first_category {
-                        Some(min) => color::palette_slot(c.round() as i64, min) as f32,
-                        None => (c - oc) as f32,
-                    };
-                    v.push([(x - ox) as f32, (y - oy) as f32, cv]);
-                }
-            }
+            chunk.push(x, y, c, first_category);
             extend(pxr, x);
             extend(pyr, y);
             extend(&mut acc.cr, c);
@@ -1030,6 +1093,19 @@ impl Samples {
         self.len() == 0
     }
 
+    /// The current panel layout and scaling.
+    pub fn display(&self) -> Display {
+        *self.display.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Change the panel layout and scaling (the grid and selfscale options
+    /// of `it`; its iteration axis is ignored). Returns any warnings.
+    pub fn set_display(&self, it: &IterArgs) -> Vec<String> {
+        let mut warnings = Vec::new();
+        *self.display.lock().unwrap_or_else(|e| e.into_inner()) = Display::new(it, self.iterating, &mut warnings);
+        warnings
+    }
+
     /// Whether the panels are binned (too many samples to keep in memory).
     pub fn binned(&self) -> bool {
         self.plan.is_some()
@@ -1043,8 +1119,9 @@ impl Samples {
     /// overall ones with selfscale (or without iteration).
     pub fn panel_ranges(&self, i: usize) -> (Range, Range) {
         let p = &self.panels[i];
-        let x = if !self.iterating || self.xselfscale { self.xrange } else { p.xrange };
-        let y = if !self.iterating || self.yselfscale { self.yrange } else { p.yrange };
+        let d = self.display();
+        let x = if !self.iterating || d.xselfscale { self.xrange } else { p.xrange };
+        let y = if !self.iterating || d.yselfscale { self.yrange } else { p.yrange };
         (pad(x, self.xaxis), pad(y, self.yaxis))
     }
 
@@ -1058,8 +1135,23 @@ impl Samples {
                 Some(Points::Xyc(_)) => self.bin_chunks::<3>(chunks, view),
                 _ => self.bin_chunks::<2>(chunks, view),
             },
-            PanelData::Overview { grid, view: src } => resample(grid, *src, view),
+            PanelData::Overview { grid, view: src } => match self.drill(i, view) {
+                Some(d) => match d.chunks.first().map(|c| &c.points) {
+                    Some(Points::Xyc(_)) => self.bin_chunks::<3>(&d.chunks, view),
+                    _ => self.bin_chunks::<2>(&d.chunks, view),
+                },
+                None => resample(grid, *src, view),
+            },
         }
+    }
+
+    /// The kept samples of binned panel `i` around a re-read view, if
+    /// they cover view `v`.
+    fn drill(&self, i: usize, v: BinView) -> Option<Arc<Drill>> {
+        let drills = self.drills.lock().unwrap_or_else(|e| e.into_inner());
+        let d = drills.get(&i)?;
+        let inside = |r: Range, w: Range| r.0 >= w.0 && r.1 <= w.1;
+        (inside(v.x, d.window.0) && inside(v.y, d.window.1)).then(|| d.clone())
     }
 
     /// Whether `bin` shows panel `i` coarser than this view's pixels, so
@@ -1069,7 +1161,8 @@ impl Samples {
             PanelData::Points(_) => false,
             PanelData::Overview { view: src, .. } => {
                 let cells = |r: Range, s: Range, n: usize| (r.1 - r.0) / (s.1 - s.0) * n as f64;
-                cells(xr, src.x, src.w) < w as f64 || cells(yr, src.y, src.h) < h as f64
+                let coarse = cells(xr, src.x, src.w) < w as f64 || cells(yr, src.y, src.h) < h as f64;
+                coarse && self.drill(i, BinView { x: xr, y: yr, w, h }).is_none()
             }
         }
     }
@@ -1077,6 +1170,10 @@ impl Samples {
     /// Bin binned panels' samples into views (panel index, view) by
     /// re-reading the MS: one pass for all of them, skipping rows that can't
     /// be in any of the views. `stop` can cancel it (a `Cancelled` error).
+    ///
+    /// The samples around each view (a window twice its size) are kept in
+    /// memory too, if they fit in half the memory budget, replacing those
+    /// kept before: views inside that window then bin exactly from memory.
     pub fn refine(
         &self,
         views: &[(usize, BinView)],
@@ -1090,18 +1187,88 @@ impl Samples {
         if let Some(p) = progress {
             p.total.store(plan.ms.nrow, Ordering::Relaxed);
         }
+        let grow = |r: Range| (r.0 - (r.1 - r.0) / 2.0, r.1 + (r.1 - r.0) / 2.0);
+        let windows: Vec<(Range, Range)> = views.iter().map(|(_, v)| (grow(v.x), grow(v.y))).collect();
         // Averaging bins span rows (whose times start the bins), so with averaging every row is read.
         if plan.avg.is_none() {
-            let window = |f: fn(&BinView) -> Range| views.iter().map(|(_, v)| f(v)).fold(EMPTY, union);
-            plan.windows = vec![(plan.xaxis, window(|v| v.x)), (plan.yaxis, window(|v| v.y))];
+            let window = |f: fn(&(Range, Range)) -> Range| windows.iter().map(f).fold(EMPTY, union);
+            plan.windows = vec![(plan.xaxis, window(|w| w.0)), (plan.yaxis, window(|w| w.1))];
         }
         let panel_of: HashMap<i64, usize> = views.iter().enumerate().map(|(j, (i, _))| (self.panels[*i].key, j)).collect();
-        let bin_views: Vec<BinView> = views.iter().map(|(_, v)| *v).collect();
         let c0 = plan.c0();
-        let grids = plan.bin_views(progress, Some(stop), &bin_views, &panel_of, &self.color, c0);
+        let with_color = plan.caxis.is_some();
+        let first_category = match &self.color {
+            ColorBy::Categorical { values, .. } => Some(values.first().map_or(0, |v| v.0)),
+            _ => None,
+        };
+        let per_sample = if with_color { 12 } else { 8 };
+        let limit = memory_budget() / 2 / per_sample;
+        let count = AtomicUsize::new(0);
+        let k = self.color.channels();
+        struct Acc {
+            grids: Vec<Grid>,
+            kept: Vec<Option<Chunk>>,
+            last: Option<(i64, Option<usize>)>,
+            uncounted: usize,
+        }
+        let init = || Acc {
+            grids: views.iter().map(|(_, v)| Grid::new(v.w, v.h, k)).collect(),
+            kept: views.iter().map(|_| None).collect(),
+            last: None,
+            uncounted: 0,
+        };
+        let states = plan.fold_points(progress, Some(stop), init, |acc, x, y, c, key| {
+            let j = match acc.last {
+                Some((k, j)) if k == key => j,
+                _ => {
+                    let j = panel_of.get(&key).copied();
+                    acc.last = Some((key, j));
+                    j
+                }
+            };
+            let Some(j) = j else { return };
+            if let Some(px) = views[j].1.pixel(x, y) {
+                acc.grids[j].add_raw(px, c, &self.color, c0);
+            }
+            let (wx, wy) = windows[j];
+            if x >= wx.0 && x <= wx.1 && y >= wy.0 && y <= wy.1 && count.load(Ordering::Relaxed) <= limit {
+                acc.kept[j].get_or_insert_with(|| Chunk::new(x, y, c, with_color)).push(x, y, c, first_category);
+                acc.uncounted += 1;
+                if acc.uncounted == 1 << 16 {
+                    count.fetch_add(acc.uncounted, Ordering::Relaxed);
+                    acc.uncounted = 0;
+                }
+            }
+        });
         plan.windows.clear();
-        let mut grids = grids?.0;
-        grids.iter_mut().for_each(|g| g.normalize(&self.color, c0));
+        let states = states?;
+        let fits = count.load(Ordering::Relaxed) <= limit;
+        let mut per_view: Vec<(Vec<Grid>, Vec<Chunk>)> = views.iter().map(|_| (Vec::new(), Vec::new())).collect();
+        for acc in states {
+            for (j, (g, chunk)) in acc.grids.into_iter().zip(acc.kept).enumerate() {
+                per_view[j].0.push(g);
+                per_view[j].1.extend(chunk.filter(|_| fits));
+            }
+        }
+        let mut drills = HashMap::new();
+        let grids = per_view
+            .into_iter()
+            .zip(views)
+            .zip(windows)
+            .map(|(((grids, mut chunks), &(i, v)), window)| {
+                if fits {
+                    chunks.par_iter_mut().for_each(|c| {
+                        c.points.sort(false);
+                        c.points.shrink_to_fit();
+                    });
+                    drills.insert(i, Arc::new(Drill { window, chunks }));
+                }
+                let mut g = Grid::sum(&grids, v.w, v.h, k);
+                g.normalize(&self.color, c0);
+                g
+            })
+            .collect();
+        *self.drills.lock().unwrap_or_else(|e| e.into_inner()) = drills;
         Ok(grids)
     }
 
@@ -1119,7 +1286,8 @@ impl Samples {
             })
             .collect();
         let page_title = self.iterating.then_some(self.title.as_str());
-        let dims = plot::panel_dims(size, page_title, &self.layout, &specs, &self.color)?;
+        let layout = self.display().layout;
+        let dims = plot::panel_dims(size, page_title, &layout, &specs, &self.color)?;
         let bins: Vec<(usize, BinView)> =
             views.iter().zip(&dims).map(|(&(i, x, y), &(w, h))| (i, BinView { x, y, w: w as usize, h: h as usize })).collect();
         let coarse: Vec<(usize, BinView)> = bins.iter().copied().filter(|&(i, v)| self.needs_refine(i, v.x, v.y, v.w, v.h)).collect();
@@ -1131,7 +1299,7 @@ impl Samples {
                 false => Ok(self.bin(i, v.x, v.y, v.w, v.h)),
             })
             .collect::<Result<Vec<_>>>()?;
-        plot::draw_pages(path, size, page_title, &self.layout, &specs, &self.color, grids)?;
+        plot::draw_pages(path, size, page_title, &layout, &specs, &self.color, grids)?;
         Ok(())
     }
 
@@ -1377,9 +1545,8 @@ mod tests {
             title: String::new(),
             warnings: Vec::new(),
             iterating: false,
-            layout: Layout { rows: 1, cols: 1, xshared: false, yshared: false },
-            xselfscale: false,
-            yselfscale: false,
+            display: Mutex::new(Display { layout: Layout { rows: 1, cols: 1, xshared: false, yshared: false }, xselfscale: false, yselfscale: false }),
+            drills: Mutex::new(HashMap::new()),
             plan: None,
         }
     }

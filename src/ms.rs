@@ -4,7 +4,41 @@
 use anyhow::{Context, Result};
 use rubbl_casatables::{Table, TableOpenMode};
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+
+/// The most recently loaded MS's metadata, reused while its files are unchanged.
+static CACHE: Mutex<Option<(PathBuf, Fingerprint, Arc<MsMeta>)>> = Mutex::new(None);
+
+/// Latest modification time and total size of an MS's files (the main
+/// table's and its subtables'), to tell whether it changed since it was read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Fingerprint(SystemTime, u64);
+
+impl Default for Fingerprint {
+    fn default() -> Self {
+        Fingerprint(SystemTime::UNIX_EPOCH, 0)
+    }
+}
+
+pub fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    let mut fp = Fingerprint(SystemTime::UNIX_EPOCH, 0);
+    let mut add = |m: &std::fs::Metadata| {
+        fp.0 = fp.0.max(m.modified().unwrap_or(SystemTime::UNIX_EPOCH));
+        fp.1 += m.len();
+    };
+    for entry in std::fs::read_dir(path).ok()?.flatten() {
+        let meta = entry.metadata().ok()?;
+        add(&meta);
+        if meta.is_dir() {
+            for sub in std::fs::read_dir(entry.path()).ok()?.flatten() {
+                add(&sub.metadata().ok()?);
+            }
+        }
+    }
+    Some(fp)
+}
 
 pub struct MsMeta {
     pub nrow: usize,
@@ -38,6 +72,26 @@ pub struct MsMeta {
 }
 
 impl MsMeta {
+    /// The metadata of the MS at `path`, reusing the last one loaded if it's
+    /// the same MS and its files haven't changed since.
+    pub fn load_cached(path: &Path) -> Result<Arc<Self>> {
+        let fp = fingerprint(path);
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(fp), Some((p, f, meta))) = (fp, cache.as_ref())
+            && p == path
+            && *f == fp
+        {
+            return Ok(meta.clone());
+        }
+        // Free the old one before loading (it can be gigabytes).
+        *cache = None;
+        let meta = Arc::new(Self::load(path)?);
+        if let Some(fp) = fp {
+            *cache = Some((path.to_path_buf(), fp, meta.clone()));
+        }
+        Ok(meta)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let mut t = Table::open(path, TableOpenMode::Read)
             .with_context(|| format!("opening {}", path.display()))?;

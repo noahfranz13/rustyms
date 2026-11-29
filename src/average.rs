@@ -29,7 +29,7 @@ use std::collections::HashMap;
 const C_M_PER_S: f64 = 299_792_458.0;
 
 /// Averaging options, mirroring plotms.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct AvgArgs {
     /// Seconds to average together ("" = no time averaging).
     pub avgtime: String,

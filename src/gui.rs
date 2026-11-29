@@ -13,7 +13,7 @@
 use crate::axis::{AXIS_NAMES, Axis};
 use crate::color::{ColorBy, viridis_lut};
 use crate::datacol::DATACOLUMN_NAMES;
-use crate::iter::ITERAXIS_NAMES;
+use crate::iter::{ITERAXIS_NAMES, IterArgs};
 use crate::{BinView, PlotRequest, Progress, Samples, plot};
 use eframe::egui::{self, Color32, ColorImage, Id, TextureHandle, TextureOptions, Vec2};
 use egui_plot::{CoordinatesFormatter, Corner, GridMark, Plot, PlotBounds, PlotImage, PlotPoint};
@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 /// Open the window, pre-filled from `req`, and plot it right away.
 pub fn run(req: PlotRequest) -> anyhow::Result<()> {
+    crate::enable_row_cache();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_inner_size([1400.0, 900.0]).with_title("rustyms"),
         ..Default::default()
@@ -173,6 +174,7 @@ impl Drop for Binner {
 }
 
 struct Loading {
+    req: PlotRequest,
     progress: Arc<Progress>,
     rx: mpsc::Receiver<anyhow::Result<Samples>>,
     started: Instant,
@@ -180,6 +182,8 @@ struct Loading {
 
 /// Loaded data and the on-screen images of the current page's panels.
 struct Shown {
+    /// The request the samples were loaded for (with the current layout).
+    req: PlotRequest,
     samples: Arc<Samples>,
     binner: Binner,
     page: usize,
@@ -193,7 +197,7 @@ struct Shown {
 
 impl Shown {
     fn pages(&self) -> usize {
-        self.samples.panels().len().div_ceil(self.samples.layout.per_page()).max(1)
+        self.samples.panels().len().div_ceil(self.samples.display().layout.per_page()).max(1)
     }
 
     fn go_to_page(&mut self, page: usize) {
@@ -226,7 +230,7 @@ impl App {
             let _ = tx.send(Samples::load(&req, Some(&p)));
             ctx.request_repaint();
         });
-        self.loading = Some(Loading { progress, rx, started: Instant::now() });
+        self.loading = Some(Loading { req: self.form.clone(), progress, rx, started: Instant::now() });
         self.error = None;
     }
 
@@ -234,8 +238,8 @@ impl App {
     /// thread (it may re-read the data for zoomed-in binned panels).
     fn start_save(&mut self, ctx: &egui::Context) {
         let Some(s) = &self.shown else { return };
-        let first = s.page * s.samples.layout.per_page();
-        let count = s.samples.layout.per_page().min(s.samples.panels().len().saturating_sub(first));
+        let first = s.page * s.samples.display().layout.per_page();
+        let count = s.samples.display().layout.per_page().min(s.samples.panels().len().saturating_sub(first));
         let views: Vec<_> = (0..count)
             .map(|slot| match s.requested.get(&slot) {
                 Some(v) => (first + slot, v.x, v.y),
@@ -260,8 +264,25 @@ impl App {
         self.saved = None;
     }
 
+    /// Apply grid and selfscale changes to the shown plot right away when
+    /// nothing else in the form changed: they don't need the data re-read.
+    fn apply_display_changes(&mut self) {
+        let Some(s) = &mut self.shown else { return };
+        if self.form.iteration == s.req.iteration {
+            return;
+        }
+        let mut same_data = self.form.clone();
+        same_data.iteration = IterArgs { iteraxis: self.form.iteration.iteraxis.clone(), ..s.req.iteration.clone() };
+        if same_data == s.req {
+            s.samples.set_display(&self.form.iteration);
+            s.req.iteration = self.form.iteration.clone();
+            s.go_to_page(0);
+        }
+    }
+
     /// Pick up finished loads and re-binned images.
     fn poll(&mut self, ctx: &egui::Context) {
+        self.apply_display_changes();
         if let Some(rx) = &self.saving {
             match rx.try_recv() {
                 Ok(r) => {
@@ -277,6 +298,7 @@ impl App {
                 Ok(Ok(samples)) => {
                     let samples = Arc::new(samples);
                     self.shown = Some(Shown {
+                        req: l.req.clone(),
                         binner: Binner::new(samples.clone(), ctx.clone()),
                         samples,
                         page: 0,
@@ -297,7 +319,7 @@ impl App {
             }
         }
         if let Some(s) = &mut self.shown {
-            let first = s.page * s.samples.layout.per_page();
+            let first = s.page * s.samples.display().layout.per_page();
             let results: Vec<(usize, Binned)> = s.binner.out.lock().unwrap().drain().collect();
             for (slot, b) in results {
                 if b.view.panel != first + slot {
@@ -324,6 +346,10 @@ impl App {
                 s.load_secs,
                 s.bin_millis
             );
+            let cached = crate::row_cache_bytes();
+            if cached > 0 {
+                self.status += &format!(" · {:.1} GB of raw data cached", cached as f64 / 1e9);
+            }
             if s.binner.refining.load(Ordering::Relaxed) {
                 let p = &s.binner.refine_progress;
                 let (done, total) = (p.done.load(Ordering::Relaxed), p.total.load(Ordering::Relaxed).max(1));
@@ -514,7 +540,8 @@ impl App {
             });
         }
 
-        let layout = samples.layout;
+        let display = samples.display();
+        let layout = display.layout;
         let first = s.page * layout.per_page();
         let count = layout.per_page().min(samples.panels().len().saturating_sub(first));
         let reset = std::mem::take(&mut s.reset_view);
@@ -525,8 +552,8 @@ impl App {
             (avail.y - spacing.y * (layout.rows - 1) as f32) / layout.rows as f32,
         );
         // Linked axes keep self-scaled panels zoomed together.
-        let link = (samples.iterating && (samples.xselfscale || samples.yselfscale))
-            .then(|| (Id::unique(("rustyms-link", s.page)), [samples.xselfscale, samples.yselfscale]));
+        let link = (samples.iterating && (display.xselfscale || display.yselfscale))
+            .then(|| (Id::unique(("rustyms-link", s.page, layout.rows, layout.cols)), [display.xselfscale, display.yselfscale]));
         let mut views = Vec::new();
         for row in 0..layout.rows {
             ui.horizontal(|ui| {

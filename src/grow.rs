@@ -56,8 +56,9 @@ pub struct GrowGrid {
     known: (Option<Range>, Option<Range>),
     /// The first samples (x, y, color value), kept exactly.
     seed: Vec<[f64; 3]>,
-    /// Started once there are `SEED` samples. Rows count up from the low
-    /// y end here (row 0 is the bottom), unlike output grids.
+    /// Started once there are `SEED` samples. Column-major (cell = x * n +
+    /// y), with y counting up from the low end: a row's samples share one or
+    /// a few x values, so they land close together in memory.
     grid: Option<(Grid, Extent, Extent)>,
 }
 
@@ -86,7 +87,7 @@ impl GrowGrid {
         while !ey.contains(y) {
             grow(grid, ey, y, false);
         }
-        grid.add_raw(ey.cell(y, n) * n + ex.cell(x, n), c, color, c0);
+        grid.add_raw(ex.cell(x, n) * n + ey.cell(y, n), c, color, c0);
     }
 
     /// Add these samples to `out`, which covers view `v`: the seed samples
@@ -99,15 +100,15 @@ impl GrowGrid {
         }
         let Some((grid, ex, ey)) = &self.grid else { return };
         let (n, k) = (self.n, grid.k);
-        for iy in 0..n {
-            let yc = ey.center(iy, n);
-            for ix in 0..n {
-                let cell = iy * n + ix;
+        for ix in 0..n {
+            let xc = ex.center(ix, n);
+            for iy in 0..n {
+                let cell = ix * n + iy;
                 let count = grid.counts[cell];
                 if count == 0 {
                     continue;
                 }
-                if let Some(i) = v.pixel(ex.center(ix, n), yc) {
+                if let Some(i) = v.pixel(xc, ey.center(iy, n)) {
                     out.counts[i] += count;
                     for j in 0..k {
                         out.sums[i * k + j] += grid.sums[cell * k + j];
@@ -124,7 +125,8 @@ fn grow(grid: &mut Grid, e: &mut Extent, v: f64, along_x: bool) {
     let half = n / 2;
     // Old cells 2i and 2i+1 become new cell `offset + i`.
     let offset = if v < e.lo { half } else { 0 };
-    let index = |a: usize, b: usize| if along_x { b * n + a } else { a * n + b };
+    // `a` counts along the axis being doubled, `b` along the other one.
+    let index = |a: usize, b: usize| if along_x { a * n + b } else { b * n + a };
     let mut counts = vec![0u32; n * n];
     let mut sums = vec![0f32; n * n * k];
     for b in 0..n {

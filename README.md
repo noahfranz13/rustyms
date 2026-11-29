@@ -118,6 +118,22 @@ background, while the previous image stretches to the new view. On the 259M-samp
 benchmark MS, the first plot appears after about 6 s (plotms: 72.5 s), and
 each zoom step re-draws in about 80–140 ms on a 12-core laptop CPU.
 
+#### What the window keeps between plots
+
+- **Grid and range settings** (grid rows and columns, "same x/y range",
+  shared axes) apply to the shown plot right away, without reading anything.
+- **The MS's metadata** (the main table's scalar columns and the subtables)
+  is reused by the next plot of the same MS while its files are unchanged.
+- **The selection's raw data** (its visibilities, plus FLAG, WEIGHT, SIGMA and
+  UVW) is kept after a plot when it fits in the memory budget alongside the
+  samples. A later plot of the same rows reads it from memory instead of the
+  disk: other axes or data columns already kept, a color axis, iteration,
+  averaging, or a narrower selection. It's replaced by a plot that needs other
+  rows or columns, and not kept at all when it doesn't fit (so a huge MS
+  behaves as before). The status line shows its size. On the 259M-sample
+  benchmark MS it takes 2.4 GB, and re-plotting with other axes takes about
+  2 s instead of 3.3 s even with the MS already in the system's file cache.
+
 #### Data too big for memory
 
 By default the samples may use up to 40% of the available memory. To allow
@@ -134,13 +150,17 @@ that grid, which is instant. Once a view is zoomed in beyond the grid's
 resolution and stays put for a moment, rustyms re-reads the data in the
 background and replaces the blocky image with an exact one. With a row-based
 x or y axis such as `time`, `scan` or `baseline`, it only reads the rows
-inside the view, so zoomed-in time ranges come back quickly. The status line
+inside the view, so zoomed-in time ranges come back quickly. Re-reading also
+keeps the samples around the view (a window twice its size) in memory when
+they fit in half the budget, so zooming and panning inside that window stay
+exact and instant: on the MS below, 49M kept samples re-draw in 33 ms instead
+of being re-read in about 2 s. The status line
 says when the panels are binned and shows the re-reading progress. With
 averaging, rustyms first tries to keep the averaged samples, and switches to
 the grid if they turn out not to fit.
 
 On a 141 GB VLA MS (24M rows, 3.6 billion unflagged samples) on the same
-laptop, the window opens its binned plot after about 40 s, using under 5 GB
+laptop, the window opens its binned plot after 35–45 s, using about 5 GB
 of memory. Zooming re-draws in 10–20 ms, and re-reading a zoomed-in time
 range takes about a second. A PNG of the whole MS takes 35–40 s, with or
 without averaging, and a single spw takes a few seconds.
@@ -229,7 +249,11 @@ ranges to float32 precision:
   memory, and binned on a growing grid (forced with a tiny
   `RUSTYMS_MAX_MEMORY`). Their panels, counts and ranges must match, no
   sample may land more than a pixel from where exact binning puts it, and a
-  zoomed-in view re-read from the MS must bin like the in-memory samples.
+  zoomed-in view re-read from the MS must bin like the in-memory samples, as
+  must a smaller view inside it binned from the samples kept around it.
+- The Rust test `tests/cache.rs` checks that plots read through the GUI's
+  raw-data cache (other axes, a narrower selection, averaging) match the same
+  plots read from disk, and that they used the cache rather than rebuilding it.
 
 `bench/` has the I/O and plotms timing scripts. `cargo run --release --bin
 bench_bin <ms>` times loading samples and re-binning them, as the GUI does.
